@@ -47,7 +47,8 @@ jobs:
           user=$(jq -er .user.id <<< "$session")
           k rollout restart deployment/gallery
           k rollout status deployment/gallery --timeout=2m
-          request "$base/readyz"
+          # A Ready replacement pod can precede the Service's EndpointSlice/kube-proxy update.
+          request --retry 8 --retry-delay 1 --retry-connrefused "$base/readyz"
           jq -ce '{refresh_token}' <<< "$session" | request --json @- "$base/v1/sessions/refresh" | \
             jq -e --arg user "$user" '.user.id == $user'
       - name: Show cluster diagnostics on failure

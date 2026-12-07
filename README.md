@@ -53,6 +53,9 @@ Requests with a body use `Content-Type: application/json`. Private routes take `
 
 Guardrails are enforced on the server: five new shares per owner per rolling 24 hours (deleting one does not refund it), size limits, and a seven-day cooldown between ownership transfers. Recovery codes have 120 bits of entropy in the app. A lost session **and** lost recovery code cannot be reset by email. Apply request limits at your HTTPS ingress if you run a public gallery. Without Turnstile there is no human-verification service; server limits reduce spam but do not establish that one account equals one person.
 
+
+Signup and recovery each admit up to 60 attempts per minute across the instance. Without Turnstile, the service also caps successful signups at 500 per UTC day; that counter survives restarts. These are shared limits, not per-IP guarantees.
+
 ## Moderation, backups and restore
 
 Run these as the service user against the same `GALLERY_DB` (e.g. with `docker compose exec`). There is deliberately **no remote admin API**.

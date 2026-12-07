@@ -1,6 +1,6 @@
 services:
   gallery:
-    image: ${GALLERY_IMAGE:-ghcr.io/linuxct/glyphworks-backend:latest}
+    image: ${GALLERY_IMAGE:-ghcr.io/linuxct/glyphworks-backend@sha256:c48a2c06a7644ab3b4997c8d28866bcf80bd00cd16adcaf9fdabff487fbbc4b6}
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
