@@ -7,4 +7,4 @@ resources:
   - service.yaml
 images:
   - name: ghcr.io/linuxct/glyphworks-backend
-    newTag: sha-ac120371a2d221777b8ae0c94ca89bc4cf2ee319
+    newTag: sha-284a78831429ef693b3c7acaa98d5ae39e15644f
