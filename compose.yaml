@@ -1,0 +1,11 @@
+services:
+  gallery:
+    extends:
+      file: compose.ghcr.yaml
+      service: gallery
+    image: glyphworks-backend:local
+    build: .
+    pull_policy: build
+
+volumes:
+  gallery-data:

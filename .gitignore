@@ -1,0 +1,9 @@
+/gallery
+/glyphworks-backend
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.env
+.env.*

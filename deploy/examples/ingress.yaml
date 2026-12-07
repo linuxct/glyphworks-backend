@@ -1,0 +1,24 @@
+# Not included in deploy/k3s. Set the hostname, ingress class and TLS secret first.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gallery
+  namespace: glyphworks
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [gallery.example.invalid]
+      secretName: gallery-tls
+  rules:
+    - host: gallery.example.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gallery
+                port:
+                  name: http

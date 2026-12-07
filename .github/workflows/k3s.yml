@@ -1,0 +1,62 @@
+name: K3s smoke
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  rollout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: docker.io/library/glyphworks-ci:checkout
+      K3S: rancher/k3s:v1.35.5-k3s1@sha256:2074403abe1bded11ef3dde09d457e13be8e0b64c218b1c4f8269b4565cfbc65
+      CURL_IMAGE: curlimages/curl:8.19.0@sha256:c03110c736db81bbe1be0296f1f1608c81b954b01626bdfb0a8f84e5bd00ff3c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install k3d v5.8.3
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo k3d https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64
+          echo 'dbaa79a76ace7f4ca230a1ff41dc7d8a5036a8ad0309e9c54f9bf3836dbe853e  k3d' | sha256sum -c -
+          chmod +x k3d
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          echo "KUBECONFIG=$RUNNER_TEMP/gallery-kubeconfig" >> "$GITHUB_ENV"
+      - name: Create disposable cluster and load this checkout's image
+        run: |
+          docker buildx build --load -t "$IMAGE" .
+          k3d cluster create gallery-ci --image "$K3S" --wait --timeout 3m \
+            --kubeconfig-switch-context=false --kubeconfig-update-default=false \
+            --k3s-arg '--disable=traefik,servicelb@server:*'
+          k3d kubeconfig get gallery-ci > "$KUBECONFIG"
+          k3d image import "$IMAGE" -c gallery-ci
+      - name: Deploy and verify storage, probes, service and restart
+        run: |
+          kubectl create namespace glyphworks
+          k() { kubectl -n glyphworks "$@"; }
+          k apply -k deploy/ci
+          k rollout status deployment/gallery --timeout=2m
+          test "$(k get pvc gallery-data -o jsonpath='{.status.phase}')" = Bound
+          k run probe --restart=Never --image="$CURL_IMAGE" --command -- sleep 600
+          k wait --for=condition=Ready pod/probe --timeout=2m
+          request() { k exec -i probe -- curl -fsS --max-time 10 "$@"; }
+          base=http://gallery:8080
+          request --retry 5 --retry-all-errors "$base/healthz"
+          request "$base/readyz"
+          session=$(request --json '{}' "$base/v1/sessions")
+          user=$(jq -er .user.id <<< "$session")
+          k rollout restart deployment/gallery
+          k rollout status deployment/gallery --timeout=2m
+          request "$base/readyz"
+          jq -ce '{refresh_token}' <<< "$session" | request --json @- "$base/v1/sessions/refresh" | \
+            jq -e --arg user "$user" '.user.id == $user'
+      - name: Show cluster diagnostics on failure
+        if: failure()
+        run: |
+          if [[ -s "$KUBECONFIG" ]]; then
+            kubectl -n glyphworks get pods,pvc,events
+            kubectl -n glyphworks logs deployment/gallery --tail=80
+          fi
+      - name: Remove disposable cluster
+        if: always()
+        run: if command -v k3d >/dev/null; then k3d cluster delete gallery-ci; fi
