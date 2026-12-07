@@ -44,28 +44,32 @@ func (m *telegramModerator) catalogMessage(ctx context.Context, messageID int64,
 	return err
 }
 
-func (m *telegramModerator) showCatalog(ctx context.Context, db *sql.DB, messageID int64, after string) error {
-	items, more, err := catalogPage(ctx, db, after)
+func (m *telegramModerator) showCatalog(ctx context.Context, db *sql.DB, messageID int64, filter, after string) error {
+	page, err := catalogPage(ctx, db, filter, after)
 	if err != nil {
 		return err
 	}
-	rows := make(catalogKeyboard, 0, len(items)+1)
-	for _, item := range items {
+	rows := make(catalogKeyboard, 0, len(page.items)+3)
+	rows = append(rows, []catalogButton{{"All", "list:all"}, {"Pending", "list:pending"}},
+		[]catalogButton{{"Approved", "list:approved"}, {"Hidden", "list:hidden"}})
+	for _, item := range page.items {
 		rows = append(rows, []catalogButton{{fmt.Sprintf("%s · %q", item.Status, item.Title), "item:" + item.ReviewID}})
 	}
 	var nav []catalogButton
 	if after != "" {
-		nav = append(nav, catalogButton{"First page", "list:"})
+		nav = append(nav, catalogButton{"First page", "list:" + filter})
 	}
-	if more {
-		nav = append(nav, catalogButton{"Next", "list:" + items[len(items)-1].ID})
+	if page.more {
+		nav = append(nav, catalogButton{"Next", "list:" + filter + ":" + page.items[len(page.items)-1].ID})
 	}
 	if len(nav) != 0 {
 		rows = append(rows, nav)
 	}
-	text := "Submissions — select one to manage."
-	if len(items) == 0 {
-		text = "No submissions on this page."
+	text := fmt.Sprintf("Submissions: %s\nPending: %d · Approved: %d · Hidden: %d", filter, page.pending, page.approved, page.hidden)
+	if len(page.items) == 0 {
+		text += "\n\nNo submissions on this page."
+	} else {
+		text += "\n\nSelect a submission to manage."
 	}
 	return m.catalogMessage(ctx, messageID, text, rows)
 }
@@ -93,8 +97,15 @@ func (m *telegramModerator) showCatalogItem(ctx context.Context, messageID int64
 func (m *telegramModerator) catalogCallback(ctx context.Context, db *sql.DB, messageID int64, action, arg string) (string, error) {
 	const unknown = "Unknown review action."
 	const stale = "Submission changed or was removed. Select it again."
-	if action == "list" && (arg == "" || validID(arg)) {
-		return "Submissions", m.showCatalog(ctx, db, messageID, arg)
+	if action == "list" {
+		filter, after, _ := strings.Cut(arg, ":")
+		if arg == "" || validID(arg) { // Previously delivered list:<UUID> or list: buttons.
+			filter, after = "all", arg
+		}
+		if !validCatalogFilter(filter) || (after != "" && !validID(after)) {
+			return unknown, nil
+		}
+		return "Submissions", m.showCatalog(ctx, db, messageID, filter, after)
 	}
 	var expected string
 	review := arg
@@ -122,16 +133,16 @@ func (m *telegramModerator) catalogCallback(ctx context.Context, db *sql.DB, mes
 			return "", err
 		}
 		if !changed {
-			return stale, m.showCatalog(ctx, db, messageID, "")
+			return stale, m.showCatalog(ctx, db, messageID, "all", "")
 		}
 		if change == "delete" {
-			return "Deleted.", m.showCatalog(ctx, db, messageID, "")
+			return "Deleted.", m.showCatalog(ctx, db, messageID, "all", "")
 		}
 		notice = "Visibility updated."
 	}
 	item, err := catalogItem(ctx, db, review)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && action == "delete" && expected != item.Status) {
-		return stale, m.showCatalog(ctx, db, messageID, "")
+		return stale, m.showCatalog(ctx, db, messageID, "all", "")
 	}
 	if err != nil {
 		return "", err

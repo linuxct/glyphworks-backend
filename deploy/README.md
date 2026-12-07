@@ -22,7 +22,7 @@ Both use the same named `gallery-data` volume when run under the same Compose pr
 1. Create a dedicated bot with [BotFather](https://t.me/BotFather). Open its private chat from **your own account** and press **Start**; a bot cannot start the conversation. Use your positive numeric Telegram **user ID**, not a username or group ID. If you need to look it up, inspect `message.from.id` of your `/start` via the official Bot API `getUpdates` **before** starting the gallery. Never give the token to an ID lookup website.
 2. Keep the bot token and chat ID in separate secret files (or your cluster secret manager). Each file contains just its value. Never put either value in an image, Git, an Android build, a shell command argument or public CI output.
 3. Allow outbound HTTPS to `api.telegram.org:443`. The gallery sends the complete submitted JSON to that private chat and receives decisions by long polling. No public webhook or inbound Telegram port is needed. Use a bot with no active webhook and no other `getUpdates` consumer.
-4. Send `/list` in that private chat to manage pending, approved and hidden submissions. No new secret, port, or BotFather command registration is required. [List controls and deletion behavior](../README.md#moderation-backups-and-restore).
+4. Send `/list` in that private chat. The totals cover the whole database, not just the current page; `/list approved` opens the public submissions directly. No new secret, port, or BotFather command registration is required. [List controls and deletion behavior](../README.md#moderation-backups-and-restore).
 
 **Compose:** Place the two files at `secrets/telegram_bot_token` and `secrets/telegram_chat_id` next to the Compose files. `secrets/` is gitignored. On Linux keep the host directory private (`0700`); give the container's mapped UID or GID 10001 read access to the files, e.g. group 10001 and mode `0640` on a rootful installation. The overlay mounts only these files and passes their paths, not their contents:
 
@@ -43,6 +43,8 @@ kubectl -n glyphworks create secret generic gallery-telegram \
 The checked-in Deployment references these keys; Argo CD does not need the values. Recreate the Compose container or restart the Deployment after provisioning or rotating secrets. Without credentials, reviews queue privately; an incomplete configuration stops startup.
 
 **First upgrade:** Before syncing, back up your database. Existing public listings move to pending and each is queued for review. In Telegram, inspect the attached JSON without executing it. **Accept** makes only that revision public; **Hide** retains it privately. Edits require fresh approval. During a Telegram outage, pending submissions remain private and delivery retries; duplicate messages after an uncertain send are possible, but old buttons cannot override a decision. If a message is lost or you change the moderator, `/gallery review <toy-uuid>` sends a fresh review and immediately takes that listing offline.
+
+If the bot still has the old buttons or never answers `/list`, check the image actually running: `kubectl -n glyphworks get deployment gallery -o jsonpath='{.spec.template.spec.containers[0].image}'`. Publishing a new image does not update a pinned Deployment. On the new version, tapping an old notification checks the stored revision; it cannot reapprove a withdrawn or replaced toy.
 
 ## K3s and Argo CD
 

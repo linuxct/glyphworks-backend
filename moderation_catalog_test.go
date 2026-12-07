@@ -27,19 +27,20 @@ func TestCatalogKeysetPages(t *testing.T) {
 		}
 		want[i] = catalogToy{ID: id, ReviewID: n.ID, Title: title, Kind: "toy", Owner: owners[i%2], Status: status}
 	}
-	page := func(after string, items []catalogToy, more bool) {
+	page := func(filter, after string, items []catalogToy, more bool) {
 		t.Helper()
-		got, next, err := catalogPage(t.Context(), a.db, after)
-		if err != nil || next != more || !slices.Equal(got, items) {
-			t.Fatalf("page after %q: %+v, more=%v, err=%v; want %+v, more=%v", after, got, next, err, items, more)
+		got, err := catalogPage(t.Context(), a.db, filter, after)
+		if err != nil || got.more != more || !slices.Equal(got.items, items) {
+			t.Fatalf("%s after %q: %+v, err=%v; want %+v, more=%v", filter, after, got, err, items, more)
 		}
 	}
-	page("", want[:6], true)
-	page(want[0].ID, want[1:], false) // An exactly full last page has no successor.
+	page("all", "", want[:6], true)
+	page("all", want[0].ID, want[1:], false) // An exactly full last page has no successor.
+	page("approved", want[1].ID, []catalogToy{want[4]}, false)
 	// A previously issued cursor still works after its row disappears.
 	g.call("DELETE", "toys/"+want[5].ID, tokens[5%2], "", 204, "")
-	page(want[5].ID, want[6:], false)
-	page(want[6].ID, nil, false)
+	page("all", want[5].ID, want[6:], false)
+	page("all", want[6].ID, nil, false)
 }
 
 func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
@@ -105,11 +106,11 @@ func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
 	for _, action := range []string{"enable", "disable", "delete"} {
 		change(first.ID, "pending", action, false)
 	}
-	page, _, err := catalogPage(ctx, a.db, "")
-	if err != nil || len(page) != 1 {
+	page, err := catalogPage(ctx, a.db, "all", "")
+	if err != nil || len(page.items) != 1 {
 		t.Fatalf("current revision missing: %+v (%v)", page, err)
 	}
-	review := page[0].ReviewID
+	review := page.items[0].ReviewID
 	item, err := catalogItem(ctx, a.db, review)
 	want := catalogToy{ID: id, ReviewID: review, Title: "Edit", Kind: "animation", Owner: ownerID, Status: "pending"}
 	if err != nil || item != want {

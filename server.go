@@ -89,6 +89,10 @@ func migrate(db *sql.DB) error {
 	default:
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
+	// Additive index: allow rollback to a v2 binary without touching moderation decisions.
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS toys_moderation_catalog ON toys(moderation_status,id)`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

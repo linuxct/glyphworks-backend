@@ -49,8 +49,9 @@ func (m *telegramModerator) run(ctx context.Context, db *sql.DB) {
 var errTelegramRequest = errors.New("Telegram request failed")
 
 type telegramError struct {
-	code       int
-	retryAfter time.Duration
+	code            int
+	retryAfter      time.Duration
+	unchangedOrGone bool
 }
 
 func (e *telegramError) Error() string { return fmt.Sprintf("Telegram error %d", e.code) }
@@ -68,10 +69,11 @@ func telegramCall[T any](ctx context.Context, m *telegramModerator, method, cont
 	}
 	defer resp.Body.Close()
 	var reply struct {
-		OK         bool `json:"ok"`
-		Result     T    `json:"result"`
-		ErrorCode  int  `json:"error_code"`
-		Parameters struct {
+		OK          bool   `json:"ok"`
+		Result      T      `json:"result"`
+		ErrorCode   int    `json:"error_code"`
+		Description string `json:"description"`
+		Parameters  struct {
 			RetryAfter int32 `json:"retry_after"`
 		} `json:"parameters"`
 	}
@@ -89,7 +91,10 @@ func telegramCall[T any](ctx context.Context, m *telegramModerator, method, cont
 			delay = max(delay, time.Duration(sec)*time.Second)
 		}
 	}
-	return zero, &telegramError{code, delay}
+	detail := strings.TrimPrefix(strings.ToLower(reply.Description), "bad request: ")
+	unchangedOrGone := code == http.StatusBadRequest && (detail == "message is not modified" ||
+		strings.HasPrefix(detail, "message is not modified:") || detail == "message to edit not found" || detail == "message to delete not found")
+	return zero, &telegramError{code: code, retryAfter: delay, unchangedOrGone: unchangedOrGone}
 }
 
 const telegramForm = "application/x-www-form-urlencoded"
@@ -180,9 +185,16 @@ type telegramUser struct {
 }
 
 type telegramMessage struct {
-	ID   int64        `json:"message_id"`
-	From telegramUser `json:"from"`
-	Text string       `json:"text"`
+	ID       int64        `json:"message_id"`
+	From     telegramUser `json:"from"`
+	Text     string       `json:"text"`
+	Caption  string       `json:"caption"`
+	Document *struct {
+		Filename string `json:"file_name"`
+	} `json:"document"`
+	ReplyMarkup struct {
+		Rows catalogKeyboard `json:"inline_keyboard"`
+	} `json:"reply_markup"`
 	Chat struct {
 		ID   int64  `json:"id"`
 		Type string `json:"type"`
@@ -204,6 +216,23 @@ type telegramUpdate struct {
 	ID       int64             `json:"update_id"`
 	Callback *telegramCallback `json:"callback_query"`
 	Message  *telegramMessage  `json:"message"`
+}
+
+// Bare /list always opens the entire catalog; a status argument is a shortcut to its filter.
+func catalogCommand(text string) string {
+	args := strings.Fields(text)
+	if len(args) == 0 || args[0] != "/list" {
+		return ""
+	}
+	if len(args) == 1 {
+		return "all"
+	}
+	if len(args) == 2 {
+		if filter := strings.ToLower(args[1]); validCatalogFilter(filter) {
+			return filter
+		}
+	}
+	return ""
 }
 
 func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
@@ -230,9 +259,11 @@ func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
 					if err = m.handle(ctx, db, u.Callback); err != nil {
 						break // Do not acknowledge this update until its DB write succeeds.
 					}
-				} else if msg := u.Message; msg != nil && strings.TrimSpace(msg.Text) == "/list" && m.authorized(msg.From, *msg) {
-					if err = m.showCatalog(ctx, db, 0, ""); err != nil {
-						break
+				} else if msg := u.Message; msg != nil && m.authorized(msg.From, *msg) {
+					if filter := catalogCommand(msg.Text); filter != "" {
+						if err = m.showCatalog(ctx, db, 0, filter, ""); err != nil {
+							break
+						}
 					}
 				}
 				offset = u.ID + 1
@@ -255,16 +286,13 @@ func (m *telegramModerator) handle(ctx context.Context, db *sql.DB, q *telegramC
 		text = "Unknown review action."
 		if (action == "accept" || action == "hide") && telegramReviewID.MatchString(id) {
 			decision := "approved"
-			text = "Accepted."
 			if action == "hide" {
-				decision, text = "hidden", "Hidden."
+				decision = "hidden"
 			}
-			changed, err := decideReview(ctx, db, id, decision)
+			var err error
+			text, err = m.reviewReceipt(ctx, db, q, id, decision)
 			if err != nil {
 				return err
-			}
-			if !changed {
-				text = "Review no longer pending."
 			}
 		} else if q.Message.ID > 0 {
 			var err error

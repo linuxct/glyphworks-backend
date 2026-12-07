@@ -20,24 +20,54 @@ func scanCatalogToy(row interface{ Scan(...any) error }) (catalogToy, error) {
 	return item, err
 }
 
-func catalogPage(ctx context.Context, db *sql.DB, after string) ([]catalogToy, bool, error) {
-	rows, err := db.QueryContext(ctx, catalogSelect+` WHERE id>? ORDER BY id LIMIT ?`, after, catalogPageSize+1)
+type catalogListing struct {
+	items                     []catalogToy
+	more                      bool
+	pending, approved, hidden int
+}
+
+func validCatalogFilter(filter string) bool {
+	return filter == "all" || filter == "pending" || filter == "approved" || filter == "hidden"
+}
+
+func catalogPage(ctx context.Context, db *sql.DB, filter, after string) (catalogListing, error) {
+	var page catalogListing
+	// A racing decision must not put a toy in this page but leave it out of the totals.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, false, err
+		return page, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE moderation_status='pending'),
+		count(*) FILTER (WHERE moderation_status='approved'), count(*) FILTER (WHERE moderation_status='hidden')
+		FROM toys`).Scan(&page.pending, &page.approved, &page.hidden)
+	if err != nil {
+		return page, err
+	}
+	query := catalogSelect + ` WHERE id>?`
+	args := []any{after}
+	if filter != "all" {
+		query += ` AND moderation_status=?`
+		args = append(args, filter)
+	}
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, append(args, catalogPageSize+1)...)
+	if err != nil {
+		return page, err
 	}
 	defer rows.Close()
-	items := make([]catalogToy, 0, catalogPageSize)
+	page.items = make([]catalogToy, 0, catalogPageSize)
 	for rows.Next() {
-		if len(items) == catalogPageSize {
-			return items, true, nil
+		if len(page.items) == catalogPageSize {
+			page.more = true
+			break
 		}
 		item, err := scanCatalogToy(rows)
 		if err != nil {
-			return nil, false, err
+			return page, err
 		}
-		items = append(items, item)
+		page.items = append(page.items, item)
 	}
-	return items, false, rows.Err()
+	return page, rows.Err()
 }
 
 func catalogItem(ctx context.Context, db *sql.DB, reviewID string) (catalogToy, error) {
