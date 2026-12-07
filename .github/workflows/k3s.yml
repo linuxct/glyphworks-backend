@@ -50,10 +50,13 @@ jobs:
           toy_id=$(cat /proc/sys/kernel/random/uuid)
           request -H "$auth" --json "{\"id\":\"$toy_id\",\"title\":\"CI\",\"kind\":\"toy\",\"toy\":{\"v\":1}}" \
             "$base/v1/toys" | jq -e '.moderation_status=="pending"'
+          # Nonsecret fixture. A missing challenge must be rejected locally, without calling Cloudflare.
+          k create secret generic gallery-turnstile --from-literal=TURNSTILE_SECRET=ci-fixture
           k rollout restart deployment/gallery
           k rollout status deployment/gallery --timeout=2m
           # A Ready replacement pod can precede the Service's EndpointSlice/kube-proxy update.
           request --retry 8 --retry-delay 1 --retry-connrefused "$base/readyz"
+          test "$(k exec probe -- curl -sS -o /dev/null -w '%{http_code}' --json '{}' "$base/v1/sessions")" = 403
           request -H "$auth" "$base/v1/toys/mine" | jq -e --arg id "$toy_id" 'any(.[]; .id==$id and .moderation_status=="pending")'
           request "$base/v1/toys" | jq -e 'length==0'
           test "$(k exec probe -- curl -s -o /dev/null -w '%{http_code}' "$base/v1/toys/$toy_id")" = 404

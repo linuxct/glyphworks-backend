@@ -27,7 +27,7 @@ spec:
         - name: gallery
           image: ghcr.io/linuxct/glyphworks-backend
           imagePullPolicy: Always
-          # Missing Secret = durable queue only, never automatic approval.
+          # Without Telegram, reviews queue privately. Without Turnstile, signup skips CAPTCHA.
           env:
             - name: TELEGRAM_BOT_TOKEN
               valueFrom:
@@ -40,6 +40,12 @@ spec:
                 secretKeyRef:
                   name: gallery-telegram
                   key: TELEGRAM_CHAT_ID
+                  optional: true
+            - name: TURNSTILE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: gallery-turnstile
+                  key: TURNSTILE_SECRET
                   optional: true
           ports:
             - name: http

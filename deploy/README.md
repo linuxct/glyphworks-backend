@@ -54,16 +54,14 @@ Prerequisites: a Linux amd64/arm64 cluster, access to GHCR, a default StorageCla
 
 **DNS and TLS:** Point a hostname you control at your ingress controller. Configure a trusted certificate and TLS secret in `glyphworks` (issued separately or via your existing cert-manager). Adapt [`examples/ingress.yaml`](examples/ingress.yaml) to that hostname, secret and controller; the example uses the K3s Traefik `websecure` entrypoint and is deliberately excluded from the base. Include the adapted Ingress in your own overlay. Require HTTPS on the external endpoint. Set the Android build's `GLYPHWORKS_GALLERY_URL` to that HTTPS origin, **without** `/v1`. No public hostname, issuer or certificate is supplied here.
 
-**Optional Turnstile:** Provision a Cloudflare Turnstile widget for your client integration. Configure the Android build with the site's *public* key and configure the backend with the matching *secret*. Enabling it requires outbound HTTPS to Cloudflare and clients capable of completing the challenge. For Compose export `TURNSTILE_SECRET` securely before starting the service; do not commit `.env` files. For Kubernetes keep secret values out of Git (use your organization's secret store). In your overlay patch the `gallery` container with the following required reference, then roll out; restart the pod after secret rotation. Leaving the integration unconfigured requires no Secret.
+**Optional Turnstile:** Configure the GitHub Android build with `GLYPHWORKS_TURNSTILE_SITE_KEY` (the public site key) before enabling CAPTCHA on the backend. The backend needs outbound HTTPS to Cloudflare. For Compose, set `TURNSTILE_SECRET` securely in the service environment. For k3s, the base Deployment already reads `TURNSTILE_SECRET` from the `gallery-turnstile` Secret in the `glyphworks` namespace; no overlay patch is needed. Use your cluster secret manager or create it from a protected file containing only the secret key, with no trailing newline:
 
-```yaml
-env:
-  - name: TURNSTILE_SECRET
-    valueFrom:
-      secretKeyRef:
-        name: gallery-turnstile
-        key: TURNSTILE_SECRET
+```sh
+kubectl -n glyphworks create secret generic gallery-turnstile \
+  --from-file=TURNSTILE_SECRET=secrets/turnstile_secret
 ```
+
+Sync the Deployment in Argo CD. If you add or rotate the Secret after the pod has started, restart `deployment/gallery` to reload it. If the Secret or key is absent, signup works without CAPTCHA; Telegram moderation is independent.
 
 ## Backup and restore
 
