@@ -59,8 +59,15 @@ func run(args []string) error {
 		}
 		return nil
 	}
-	if !(len(args) == 1 && (args[0] == "serve" || args[0] == "reports") || len(args) == 2 && (args[0] == "backup" || args[0] == "remove" && validID(args[1]))) {
-		return errors.New("usage: gallery [serve | healthcheck | reports | remove <toy-uuid> | backup <new-file>]")
+	if !(len(args) == 1 && (args[0] == "serve" || args[0] == "reports") || len(args) == 2 && (args[0] == "backup" || (args[0] == "remove" || args[0] == "review") && validID(args[1]))) {
+		return errors.New("usage: gallery [serve | healthcheck | reports | review <toy-uuid> | remove <toy-uuid> | backup <new-file>]")
+	}
+	var moderator *telegramModerator
+	if args[0] == "serve" {
+		var err error
+		if moderator, err = configuredModerator(); err != nil {
+			return err
+		}
 	}
 	path := envDefault("GALLERY_DB", "/data/gallery.db")
 	// Never let an operator typo silently open an empty moderation database.
@@ -75,6 +82,8 @@ func run(args []string) error {
 	}
 	defer db.Close()
 	switch args[0] {
+	case "review":
+		return requestReview(context.Background(), db, args[1])
 	case "reports":
 		return listReports(db, os.Stdout)
 	case "remove":
@@ -100,6 +109,16 @@ func run(args []string) error {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	if moderator != nil {
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			moderator.run(ctx, db)
+		}()
+		defer func() { cancel(); <-stopped }()
+	} else {
+		log.Print("Telegram moderation not configured: submissions remain private until reviewed")
 	}
 	log.Printf("gallery listening on %s", listener.Addr())
 	done := make(chan error, 1)

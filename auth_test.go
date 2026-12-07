@@ -92,6 +92,7 @@ func TestIdentityRecoveryMovesOnlyRequestedOwner(t *testing.T) {
 	expectIdentity(t, set(old.AccessToken, "Artist.1"), 200, "")
 	toyID := newID()
 	expectIdentity(t, identityCall(h, "POST", "/v1/toys", old.AccessToken, `{"id":"`+toyID+`","title":"Sample","kind":"toy","toy":{"v":1}}`), 201, "")
+	approveNextToy(t, a.db, toyID)
 	bOwner := link("register", next.AccessToken, codeB)
 	expectIdentity(t, bOwner, 200, "")
 	bID := strings.TrimSpace(bOwner.Body.String())

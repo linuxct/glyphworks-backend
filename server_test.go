@@ -12,7 +12,12 @@ import (
 
 func newTestApp(t *testing.T) *app {
 	t.Helper()
-	db, err := openDB(filepath.Join(t.TempDir(), "gallery.db"))
+	return openGalleryAt(t, filepath.Join(t.TempDir(), "gallery.db"))
+}
+
+func openGalleryAt(t *testing.T, path string) *app {
+	t.Helper()
+	db, err := openDB(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,6 +55,7 @@ func TestBackupAndModeration(t *testing.T) {
 	call("POST", "/v1/owner/register", session.Token, `{"code":"ABCDEFGHJKLMNPQRSTUVWXYZ"}`, 200)
 	id := newID()
 	call("POST", "/v1/toys", session.Token, `{"id":"`+id+`","kind":"toy","title":"Morning","toy":{"v":1}}`, 201)
+	approveNextToy(t, a.db, id)
 	var reporter struct {
 		Token string `json:"access_token"`
 	}

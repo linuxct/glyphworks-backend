@@ -1,0 +1,264 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type telegramModerator struct {
+	baseURL string
+	chatID  int64 // A positive private chat ID is also the moderator's Telegram user ID.
+	client  *http.Client
+}
+
+func newTelegramModerator(token string, chatID int64) *telegramModerator {
+	return &telegramModerator{
+		baseURL: "https://api.telegram.org/bot" + token + "/",
+		chatID:  chatID,
+		client: &http.Client{
+			Timeout:       45 * time.Second, // getUpdates long polls for 30 seconds.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+func (m *telegramModerator) run(ctx context.Context, db *sql.DB) {
+	var workers sync.WaitGroup
+	workers.Go(func() { m.notify(ctx, db) })
+	m.poll(ctx, db)
+	workers.Wait()
+}
+
+// Neither Telegram descriptions nor transport errors are safe to log: they can
+// contain the token-bearing URL, user data or chat IDs.
+var errTelegramRequest = errors.New("Telegram request failed")
+
+type telegramError struct {
+	code       int
+	retryAfter time.Duration
+}
+
+func (e *telegramError) Error() string { return fmt.Sprintf("Telegram error %d", e.code) }
+
+func telegramCall[T any](ctx context.Context, m *telegramModerator, method, contentType string, body io.Reader) (T, error) {
+	var zero T
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.baseURL+method, body)
+	if err != nil {
+		return zero, errTelegramRequest
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return zero, errTelegramRequest
+	}
+	defer resp.Body.Close()
+	var reply struct {
+		OK         bool `json:"ok"`
+		Result     T    `json:"result"`
+		ErrorCode  int  `json:"error_code"`
+		Parameters struct {
+			RetryAfter int32 `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&reply)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && err == nil && reply.OK {
+		return reply.Result, nil
+	}
+	code := resp.StatusCode
+	if code >= 200 && code < 300 {
+		code = reply.ErrorCode
+	}
+	delay := time.Duration(reply.Parameters.RetryAfter) * time.Second
+	if code == http.StatusTooManyRequests {
+		if sec, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil {
+			delay = max(delay, time.Duration(sec)*time.Second)
+		}
+	}
+	return zero, &telegramError{code, delay}
+}
+
+const telegramForm = "application/x-www-form-urlencoded"
+
+func telegramSleep(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+type telegramBackoff time.Duration
+
+func (b *telegramBackoff) retry(ctx context.Context, operation string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	*b = telegramBackoff(min(time.Minute, max(time.Second, 2*time.Duration(*b))))
+	delay := time.Duration(*b)
+	var apiErr *telegramError
+	if errors.As(err, &apiErr) {
+		delay = max(delay, apiErr.retryAfter)
+		log.Printf("telegram %s failed (code %d); retry in %s", operation, apiErr.code, delay)
+	} else {
+		log.Printf("telegram %s failed; retry in %s", operation, delay)
+	}
+	telegramSleep(ctx, delay)
+}
+
+func (m *telegramModerator) notify(ctx context.Context, db *sql.DB) {
+	var backoff telegramBackoff
+	for ctx.Err() == nil {
+		n, err := nextReview(ctx, db)
+		if err == nil && n == nil {
+			backoff = 0
+			telegramSleep(ctx, 2*time.Second)
+			continue
+		}
+		if err == nil {
+			err = m.send(ctx, n)
+		}
+		if err == nil {
+			// Crash before this write: resend the same buttons, never mint a new decision.
+			err = markReviewSent(ctx, db, n.ID)
+		}
+		if err != nil {
+			backoff.retry(ctx, "notification", err)
+		} else {
+			backoff = 0
+		}
+	}
+}
+
+func (m *telegramModerator) send(ctx context.Context, n *reviewNotice) error {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	// The revision is a server-generated lowercase hex ID. Each button carries
+	// 32 hex bytes plus its action, well below Telegram's 64-byte limit.
+	keyboard := `{"inline_keyboard":[[{"text":"Accept","callback_data":"accept:` + n.ID + `"},{"text":"Hide","callback_data":"hide:` + n.ID + `"}]]}`
+	// Writes to bytes.Buffer cannot fail. Quote the title so user-supplied
+	// newlines/control characters cannot impersonate the metadata below it.
+	_ = form.WriteField("chat_id", strconv.FormatInt(m.chatID, 10))
+	_ = form.WriteField("caption", fmt.Sprintf("Title: %q\nKind: %s\nOwner: %s\nToy ID: %s", n.Title, n.Kind, n.OwnerID, n.ToyID))
+	_ = form.WriteField("reply_markup", keyboard)
+	_ = form.WriteField("protect_content", "true")
+	part, err := form.CreatePart(textproto.MIMEHeader{
+		"Content-Disposition": {`form-data; name="document"; filename="toy.json"`},
+		"Content-Type":        {"application/json"},
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(part, n.Document); err != nil {
+		return err
+	}
+	if err := form.Close(); err != nil {
+		return err
+	}
+	_, err = telegramCall[struct{}](ctx, m, "sendDocument", form.FormDataContentType(), &body)
+	return err
+}
+
+type telegramCallback struct {
+	ID   string `json:"id"`
+	Data string `json:"data"`
+	From struct {
+		ID    int64 `json:"id"`
+		IsBot bool  `json:"is_bot"`
+	} `json:"from"`
+	Message struct {
+		Chat struct {
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
+		} `json:"chat"`
+	} `json:"message"`
+}
+
+type telegramUpdate struct {
+	ID       int64             `json:"update_id"`
+	Callback *telegramCallback `json:"callback_query"`
+}
+
+func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
+	var backoff telegramBackoff
+	var offset int64
+	var expires time.Time
+	for ctx.Err() == nil {
+		// Telegram keeps updates for at most 24 hours, and may choose a new,
+		// lower update_id after a week's silence. Never persist an old numeric
+		// watermark. Replay is safe because decisions only apply once per revision.
+		now := time.Now().UTC()
+		if now.After(expires) {
+			offset = 0
+		}
+		params := url.Values{"timeout": {"30"}, "limit": {"10"}, "allowed_updates": {`["callback_query"]`}, "offset": {strconv.FormatInt(offset, 10)}}
+		updates, err := telegramCall[[]telegramUpdate](ctx, m, "getUpdates", telegramForm, strings.NewReader(params.Encode()))
+		// Even an unsuccessful request may have acknowledged the previous batch.
+		// An empty response has acknowledged it and should not carry an offset forward.
+		offset = 0
+		expires = now.Add(24 * time.Hour)
+		if err == nil {
+			for _, u := range updates {
+				if u.Callback != nil && u.Callback.ID != "" {
+					if err = m.handle(ctx, db, u.Callback); err != nil {
+						break // Do not acknowledge this update until its DB write succeeds.
+					}
+				}
+				offset = u.ID + 1
+			}
+		}
+		if err != nil {
+			backoff.retry(ctx, "updates", err)
+		} else {
+			backoff = 0
+		}
+	}
+}
+
+var telegramReviewID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func (m *telegramModerator) handle(ctx context.Context, db *sql.DB, q *telegramCallback) error {
+	text := "Not authorized."
+	if !q.From.IsBot && q.From.ID == m.chatID && q.Message.Chat.Type == "private" && q.Message.Chat.ID == m.chatID {
+		action, id, _ := strings.Cut(q.Data, ":")
+		text = "Unknown review action."
+		if (action == "accept" || action == "hide") && telegramReviewID.MatchString(id) {
+			decision := "approved"
+			text = "Accepted."
+			if action == "hide" {
+				decision, text = "hidden", "Hidden."
+			}
+			changed, err := decideReview(ctx, db, id, decision)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				text = "Review no longer pending."
+			}
+		}
+	}
+	params := url.Values{"callback_query_id": {q.ID}, "text": {text}}
+	_, err := telegramCall[bool](ctx, m, "answerCallbackQuery", telegramForm, strings.NewReader(params.Encode()))
+	// Expired or invalid callback IDs cannot be answered; don't block newer
+	// updates behind one after a restart. The decision itself is already durable.
+	var apiErr *telegramError
+	if errors.As(err, &apiErr) && apiErr.code == http.StatusBadRequest {
+		return nil
+	}
+	return err
+}

@@ -53,20 +53,21 @@ func (a *app) toyRoutes(m *http.ServeMux) {
 }
 
 type toyListing struct {
-	ID        string `json:"id"`
-	UserID    string `json:"user_id"`
-	Title     string `json:"title"`
-	Author    string `json:"author"`
-	Kind      string `json:"kind"`
-	CreatedAt string `json:"created_at"`
+	ID               string `json:"id"`
+	UserID           string `json:"user_id"`
+	Title            string `json:"title"`
+	Author           string `json:"author"`
+	Kind             string `json:"kind"`
+	CreatedAt        string `json:"created_at"`
+	ModerationStatus string `json:"moderation_status,omitempty"`
 }
 
-const toyListings = `SELECT t.id,t.user_id,t.title,coalesce(o.username,''),t.kind,t.created_at FROM toys t JOIN owners o ON o.id=t.user_id`
+const toyListings = `SELECT t.id,t.user_id,t.title,coalesce(o.username,''),t.kind,t.created_at,t.moderation_status FROM toys t JOIN owners o ON o.id=t.user_id`
 
 func scanToy(row interface{ Scan(...any) error }) (toyListing, error) {
 	var t toyListing
 	var stamp int64
-	err := row.Scan(&t.ID, &t.UserID, &t.Title, &t.Author, &t.Kind, &stamp)
+	err := row.Scan(&t.ID, &t.UserID, &t.Title, &t.Author, &t.Kind, &stamp, &t.ModerationStatus)
 	if err == nil {
 		t.CreatedAt = time.Unix(stamp, 0).UTC().Format(time.RFC3339)
 	}
@@ -103,14 +104,26 @@ func (a *app) toyPage(w http.ResponseWriter, r *http.Request, mine bool) error {
 	base, max := 20, 101
 	var where []string
 	var args []any
+	var readTx *sql.Tx
+	queryPage := a.db.QueryContext
 	if mine {
-		_, owner, err := a.actor(r.Context(), a.db, r)
+		// Read the session's current owner link and its private listings in the
+		// same snapshot, including if a recovery claim is racing this request.
+		readTx, err = a.db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer readTx.Rollback()
+		queryPage = readTx.QueryContext
+		_, owner, err := a.actor(r.Context(), readTx, r)
 		if err != nil {
 			return err
 		}
 		base, max = 100, 100
 		where = append(where, "t.user_id=?")
 		args = append(args, owner)
+	} else {
+		where = append(where, "t.moderation_status='approved'")
 	}
 	limit, err := toyPageNumber(params, "limit", base, 1, max)
 	if err != nil {
@@ -133,11 +146,8 @@ func (a *app) toyPage(w http.ResponseWriter, r *http.Request, mine bool) error {
 		where = append(where, "instr(lower(t.title),lower(?))>0")
 		args = append(args, q)
 	}
-	query := toyListings
-	if len(where) > 0 {
-		query += " WHERE " + strings.Join(where, " AND ")
-	}
-	rows, err := a.db.QueryContext(r.Context(), query+" ORDER BY t.created_at DESC,t.id DESC LIMIT ? OFFSET ?", append(args, limit, offset)...)
+	query := toyListings + " WHERE " + strings.Join(where, " AND ") + " ORDER BY t.created_at DESC,t.id DESC LIMIT ? OFFSET ?"
+	rows, err := queryPage(r.Context(), query, append(args, limit, offset)...)
 	if err != nil {
 		return err
 	}
@@ -148,10 +158,18 @@ func (a *app) toyPage(w http.ResponseWriter, r *http.Request, mine bool) error {
 		if err != nil {
 			return err
 		}
+		if !mine {
+			item.ModerationStatus = ""
+		}
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if readTx != nil {
+		if err := readTx.Commit(); err != nil {
+			return err
+		}
 	}
 	return reply(w, 200, items)
 }
@@ -162,7 +180,7 @@ func (a *app) getToy(w http.ResponseWriter, r *http.Request) error {
 		return problem(400, "invalid")
 	}
 	var raw []byte
-	err := a.db.QueryRowContext(r.Context(), `SELECT toy FROM toys WHERE id=?`, id).Scan(&raw)
+	err := a.db.QueryRowContext(r.Context(), `SELECT toy FROM toys WHERE id=? AND moderation_status='approved'`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return problem(404, "not_found")
 	}
@@ -380,20 +398,13 @@ func (a *app) publishToy(w http.ResponseWriter, r *http.Request) error {
 			status = 200
 		case errors.Is(err, sql.ErrNoRows):
 			now := time.Now().Unix()
-			if _, err := tx.ExecContext(ctx, `DELETE FROM toy_creations WHERE user_id=? AND created_at<=?`, owner, now-86400); err != nil {
-				return err
-			}
-			var used int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM toy_creations WHERE user_id=?`, owner).Scan(&used); err != nil {
-				return err
-			}
-			if used >= 5 {
-				return problem(429, "limit")
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO toy_creations(user_id,created_at) VALUES(?,?)`, owner, now); err != nil {
+			if err := debitSubmission(ctx, tx, owner, false, now); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO toys(id,user_id,title,kind,toy,created_at) VALUES(?,?,?,?,?,?)`, body.ID, owner, body.Title, body.Kind, raw, now); err != nil {
+				return err
+			}
+			if err := enqueueReview(ctx, tx, body.ID); err != nil {
 				return err
 			}
 		default:
@@ -437,9 +448,19 @@ func (a *app) updateToy(w http.ResponseWriter, r *http.Request) error {
 		if item.Kind != body.Kind {
 			return problem(409, "conflict")
 		}
-		item.Title = body.Title
-		_, err = tx.ExecContext(ctx, `UPDATE toys SET title=?,toy=? WHERE id=?`, item.Title, string(body.Toy), id)
-		return err
+		res, err := tx.ExecContext(ctx, `UPDATE toys SET title=?1,toy=?2 WHERE id=?3 AND (title<>?1 OR toy<>?2)`, body.Title, string(body.Toy), id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err // Exact retries keep the current decision and don't use quota.
+		}
+		if err := debitSubmission(ctx, tx, owner, true, time.Now().Unix()); err != nil {
+			return err
+		}
+		item.Title, item.ModerationStatus = body.Title, "pending"
+		return enqueueReview(ctx, tx, id)
 	})
 	if err != nil {
 		return err
@@ -496,7 +517,7 @@ func (a *app) reportToy(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		var present bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM toys WHERE id=?)`, id).Scan(&present); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM toys WHERE id=? AND moderation_status='approved')`, id).Scan(&present); err != nil {
 			return err
 		}
 		if !present {

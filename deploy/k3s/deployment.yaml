@@ -27,6 +27,20 @@ spec:
         - name: gallery
           image: ghcr.io/linuxct/glyphworks-backend
           imagePullPolicy: Always
+          # Missing Secret = durable queue only, never automatic approval.
+          env:
+            - name: TELEGRAM_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gallery-telegram
+                  key: TELEGRAM_BOT_TOKEN
+                  optional: true
+            - name: TELEGRAM_CHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: gallery-telegram
+                  key: TELEGRAM_CHAT_ID
+                  optional: true
           ports:
             - name: http
               containerPort: 8080

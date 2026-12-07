@@ -1,3 +1,4 @@
+# For Telegram moderation, add -f compose.telegram.yaml; see deploy/README.md.
 services:
   gallery:
     extends:

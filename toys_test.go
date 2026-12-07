@@ -81,7 +81,8 @@ func toyBody(id, title, kind, toy string) string {
 const sampleGalleryToy = `{"v":1,"author":"Artwork credit","modified":1,"framedata":{"a":{"pixels":[0,168],"brightness":{"default":10,"42":[0]}}},"animation":{"run":{"frames":["a","a"],"dif":0.125,"loop":false}},"code":"opaque"}`
 
 func TestGalleryAccessAndRecovery(t *testing.T) {
-	g := galleryAPI{t, newTestApp(t).handler()}
+	a := newTestApp(t)
+	g := galleryAPI{t, a.handler()}
 	id := newID()
 	path := "toys/" + id
 	create := toyBody(id, "Cat", "toy", sampleGalleryToy)
@@ -98,6 +99,7 @@ func TestGalleryAccessAndRecovery(t *testing.T) {
 	const recovery = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 	owner := g.register(publisher, recovery)
 	g.call("POST", "toys", publisher, create, 201, "")
+	approveNextToy(t, a.db, id)
 	if rows := g.rows("toys", ""); len(rows) != 1 || rows[0].ID != id || rows[0].UserID != owner || rows[0].Author != "" || rows[0].Title != "Cat" || rows[0].Kind != "toy" {
 		t.Fatalf("bad public listing: %+v", rows)
 	} else if stamp, err := time.Parse(time.RFC3339, rows[0].CreatedAt); err != nil || stamp.Location() != time.UTC {
@@ -129,6 +131,7 @@ func TestGalleryAccessAndRecovery(t *testing.T) {
 	g.call("DELETE", path, publisher, "", 403, "forbidden")
 	g.call("POST", "toys", publisher, create, 403, "forbidden")
 	g.call("PUT", path, foreign, update, 200, "")
+	approveNextToy(t, a.db, id)
 	if rows := g.rows("toys/mine", foreign); len(rows) != 1 || rows[0].Title != "New cat" || rows[0].UserID != owner {
 		t.Fatalf("updated listing: %+v", rows)
 	}
@@ -153,7 +156,10 @@ func TestGallerySearchAndPaging(t *testing.T) {
 		}
 		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1)
 		g.call("POST", "toys", owner, toyBody(id, title, kind, `{"v":1}`), 201, "")
+		approveNextToy(t, a.db, id)
 	}
+	// This matching row sorts first, but must not consume a page slot.
+	g.call("POST", "toys", owner, toyBody("ffffffff-ffff-4fff-8fff-ffffffffffff", "Pending sun", "toy", `{"v":1}`), 201, "")
 	// Same-second publishes are common. The id tie-breaker keeps adjacent
 	// pages from skipping or repeating a row even when all timestamps match.
 	if _, err := a.db.Exec(`UPDATE toys SET created_at=100`); err != nil {
@@ -190,14 +196,17 @@ func TestGalleryQuotaAndRollback(t *testing.T) {
 	g.register(token, strings.Repeat("D", 24))
 	// This failure happens after the quota debit. An all-or-nothing publish
 	// leaves the account able to publish all five and exposes no partial listing.
-	if _, err := a.db.Exec(`CREATE TRIGGER reject_toy BEFORE INSERT ON toys BEGIN SELECT RAISE(ABORT,'disk write failure'); END`); err != nil {
+	if _, err := a.db.Exec(`CREATE TRIGGER reject_notice BEFORE INSERT ON review_outbox BEGIN SELECT RAISE(ABORT,'disk write failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	id := newID()
 	create := toyBody(id, "Toy", "animation", `{"v":1}`)
 	g.call("POST", "toys", token, create, 500, "internal")
 	g.call("GET", "toys/"+id, "", "", 404, "not_found")
-	if _, err := a.db.Exec(`DROP TRIGGER reject_toy`); err != nil {
+	if rows := g.rows("toys/mine", token); len(rows) != 0 {
+		t.Fatalf("failed enqueue left an owner listing: %+v", rows)
+	}
+	if _, err := a.db.Exec(`DROP TRIGGER reject_notice`); err != nil {
 		t.Fatal(err)
 	}
 	g.call("POST", "toys", token, create, 201, "")
@@ -210,7 +219,7 @@ func TestGalleryQuotaAndRollback(t *testing.T) {
 	g.call("PUT", "toys/"+id, token, `{"title":"Updated","kind":"animation","toy":{"v":1}}`, 200, "")
 	g.call("DELETE", "toys/"+id, token, "", 204, "")
 	g.call("POST", "toys", token, create, 429, "limit")
-	if _, err := a.db.Exec(`UPDATE toy_creations SET created_at=? WHERE rowid=(SELECT min(rowid) FROM toy_creations)`, time.Now().Add(-25*time.Hour).Unix()); err != nil {
+	if _, err := a.db.Exec(`UPDATE toy_submissions SET created_at=? WHERE rowid=(SELECT min(rowid) FROM toy_submissions WHERE is_edit=0)`, time.Now().Add(-25*time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	g.call("POST", "toys", token, create, 201, "")
@@ -242,27 +251,20 @@ func TestGalleryConcurrentPublications(t *testing.T) {
 			t.Fatalf("unexpected publish status %d %s", w.Code, w.Body)
 		}
 	}
-	if created != 5 || len(g.rows("toys", "")) != 5 {
+	if created != 5 || len(g.rows("toys/mine", token)) != 5 {
 		t.Fatalf("non-atomic creation quota: %d accepted", created)
 	}
 }
 
 func TestGalleryReportsAndPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gallery.db")
-	open := func() *app {
-		db, err := openDB(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		return &app{db: db}
-	}
-	a := open()
+	a := openGalleryAt(t, path)
 	g := galleryAPI{t, a.handler()}
 	id, publisher, watcher := newID(), g.login(), g.login()
 	g.register(publisher, strings.Repeat("F", 24))
 	create := toyBody(id, "Persisted", "toy", sampleGalleryToy)
 	g.call("POST", "toys", publisher, create, 201, "")
+	approveNextToy(t, a.db, id)
 	reports := "toys/" + id + "/reports"
 	reason := `{"reason":"broken"}`
 	g.call("POST", reports, "", reason, 401, "unauthorized")
@@ -273,7 +275,7 @@ func TestGalleryReportsAndPersistence(t *testing.T) {
 	if err := a.db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	a = open()
+	a = openGalleryAt(t, path)
 	g.h = a.handler()
 	if raw := g.call("GET", "toys/"+id, "", "", 200, ""); string(raw) != sampleGalleryToy {
 		t.Fatalf("document did not survive reopen: %s", raw)
@@ -292,11 +294,13 @@ func TestGalleryReportsAndPersistence(t *testing.T) {
 	g.call("DELETE", "toys/"+id, publisher, "", 204, "")
 	g.call("POST", reports, watcher, reason, 404, "not_found")
 	g.call("POST", "toys", publisher, create, 201, "")
+	approveNextToy(t, a.db, id)
 	g.call("POST", reports, watcher, reason, 204, "") // A recreated listing has no stale reports.
 }
 
 func TestGalleryToyValidation(t *testing.T) {
-	g := galleryAPI{t, newTestApp(t).handler()}
+	a := newTestApp(t)
+	g := galleryAPI{t, a.handler()}
 	token := g.login()
 	g.register(token, strings.Repeat("G", 24))
 	id := newID()
@@ -320,6 +324,7 @@ func TestGalleryToyValidation(t *testing.T) {
 	doc := prefix + strings.Repeat("<", 5120-len(prefix)-2) + `"}`
 	g.call("POST", "toys", token, toyBody(id, "Boundary", "toy", doc[:len(doc)-1]+" }"), 400, "invalid")
 	g.call("POST", "toys", token, toyBody(id, "Boundary", "toy", doc), 201, "")
+	approveNextToy(t, a.db, id)
 	if got := g.call("GET", "toys/"+id, "", "", 200, ""); string(got) != doc {
 		t.Fatalf("wire length %d, want exact 5120-byte document", len(got))
 	}

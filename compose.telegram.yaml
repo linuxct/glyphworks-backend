@@ -1,0 +1,16 @@
+# Use with compose.yaml (local build) OR compose.ghcr.yaml (published image).
+# The container runs as UID/GID 10001; it must be able to read these two files.
+services:
+  gallery:
+    environment:
+      TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
+      TELEGRAM_CHAT_ID_FILE: /run/secrets/telegram_chat_id
+    secrets:
+      - telegram_bot_token
+      - telegram_chat_id
+
+secrets:
+  telegram_bot_token:
+    file: ./secrets/telegram_bot_token
+  telegram_chat_id:
+    file: ./secrets/telegram_chat_id

@@ -1,6 +1,6 @@
 # GlyphWorks gallery backend
 
-Self-hosted API for the [GlyphWorks Android app](https://github.com/linuxct/glyphworks). One Go process and one SQLite database. The database holds the toy JSON (up to 5,120 bytes), its listing, identities, publication quota and abuse reports. There is no separate object store, PostgreSQL, Supabase, public client key or cloud account to configure. The server stores toy content; it never runs it.
+Self-hosted API for the [GlyphWorks Android app](https://github.com/linuxct/glyphworks). One Go process and one SQLite database. Users submit toys and animations for private review; nothing is public until the moderator accepts that revision. The server stores toy JSON (up to 5,120 bytes); it never runs the code. No separate object store, PostgreSQL or Supabase.
 
 ## Run with Docker Compose
 
@@ -17,7 +17,7 @@ For **k3s and Argo CD**, see [the deployment guide](deploy/README.md), [Kustomiz
 
 ## Native build and configuration
 
-Requires the Go version in `go.mod` and the modules pinned in `go.sum`. SQLite is compiled into the binary with `modernc.org/sqlite`: no SQLite daemon, C compiler or `sqlite3` CLI required. A writable data directory is required. The server listens on HTTP and needs no outbound network unless Turnstile is enabled.
+Requires the Go version in `go.mod` and the modules pinned in `go.sum`. SQLite is compiled into the binary with `modernc.org/sqlite`: no SQLite daemon, C compiler or `sqlite3` CLI required. A writable data directory is required. Allow outbound HTTPS to `api.telegram.org` for moderator notifications and, if enabled, Cloudflare for Turnstile.
 
 ```sh
 go test ./...
@@ -31,6 +31,10 @@ GALLERY_ADDR=127.0.0.1:8080 GALLERY_DB="$PWD/data/gallery.db" ./gallery serve
 | `GALLERY_ADDR` | `:8080` | HTTP listen address. Restrict exposure at the proxy/service. |
 | `GALLERY_DB` | `/data/gallery.db` | SQLite file; mount its **directory**, not just the file (WAL uses sidecars). |
 | `TURNSTILE_SECRET` | absent | Optional Cloudflare siteverify secret. When set, signups require a valid challenge; configure the corresponding **public** site key in Android. Never put this secret in Android, Git or a ConfigMap. |
+| `TELEGRAM_BOT_TOKEN` or `TELEGRAM_BOT_TOKEN_FILE` | absent | Secret BotFather token of a dedicated bot. `_FILE` reads a mounted secret instead. |
+| `TELEGRAM_CHAT_ID` or `TELEGRAM_CHAT_ID_FILE` | absent | Secret **positive numeric user ID** of the moderator's private chat with the bot. Not a username, group or channel. |
+
+Set both Telegram secrets to receive submissions. If neither is configured, uploads are still saved and stay private; setting only one is a startup error. [Compose and Kubernetes secret setup](deploy/README.md#private-telegram-moderation).
 
 Point a GitHub-flavor Android build at `GLYPHWORKS_GALLERY_URL=https://gallery.example.org` (replace the hostname; do **not** append `/v1`). No endpoint is assumed. The Play flavor does not include the gallery. The optional `GLYPHWORKS_TURNSTILE_SITE_KEY` must match the server secret and the hostname registered with Cloudflare. Changing gallery hosts starts a separate identity; this service does not import users or shares from a different backend.
 
@@ -45,20 +49,29 @@ Requests with a body use `Content-Type: application/json`. Private routes take `
 | `POST /v1/sessions/refresh`, `DELETE /v1/session` | Renew using `refresh_token`, or revoke the current login. |
 | `POST /v1/owner/register`, `POST /v1/owner/claim`, `GET /v1/owner` | Register a client-generated recovery `code`, restore ownership, or read the signed-in account's owner ID. A transfer removes the previous login's authority in the same transaction. |
 | `GET /v1/profile`, `PUT /v1/profile` | Read or change your publisher `username`. Names are case-insensitively unique. |
-| `GET /v1/toys` | Public, newest first. Optional `q`, `kind`, `limit`, `offset`. Returns a JSON array of listing metadata. |
-| `GET /v1/toys/mine`, `GET /v1/toys/{id}` | Your listings (signed in), or the public raw toy document. |
-| `POST /v1/toys` | Publish `{id, title, kind, toy}`. `id` is a client-generated UUID; `toy` is a JSON object, not an encoded string. A repeated identical create by the same owner is safe to retry. |
-| `PUT /v1/toys/{id}`, `DELETE /v1/toys/{id}` | Owner-only replace (`{title,kind,toy}`) or delete. Listing and bytes change together. |
-| `POST /v1/toys/{id}/reports` | Report a share (`{reason}`); once per signed-in account and toy. |
+| `GET /v1/toys` | Public, **approved only**, newest first. Optional `q`, `kind`, `limit`, `offset`. |
+| `GET /v1/toys/mine`, `GET /v1/toys/{id}` | A publisher's own listings include `moderation_status` (`pending`, `approved`, `hidden`). The public document endpoint returns 404 for pending/hidden IDs, even if the caller knows the UUID. |
+| `POST /v1/toys` | Submit `{id, title, kind, toy}`. The response is a receipt, **not publication**. An identical create replay by the same owner does not send another review. |
+| `PUT /v1/toys/{id}`, `DELETE /v1/toys/{id}` | Owner-only replace (`{title,kind,toy}`) or delete. A changed revision takes the listing offline and needs a fresh review. |
+| `POST /v1/toys/{id}/reports` | Report an approved share (`{reason}`); once per signed-in account and toy. |
 
 Guardrails are enforced on the server: five new shares per owner per rolling 24 hours (deleting one does not refund it), size limits, and a seven-day cooldown between ownership transfers. Recovery codes have 120 bits of entropy in the app. A lost session **and** lost recovery code cannot be reset by email. Apply request limits at your HTTPS ingress if you run a public gallery. Without Turnstile there is no human-verification service; server limits reduce spam but do not establish that one account equals one person.
 
+Each owner can submit five changed edits per rolling 24 hours, separately from the five new shares. Identical retries consume neither quota and cannot reverse a Hide decision.
 
 Signup and recovery each admit up to 60 attempts per minute across the instance. Without Turnstile, the service also caps successful signups at 500 per UTC day; that counter survives restarts. These are shared limits, not per-IP guarantees.
 
 ## Moderation, backups and restore
 
+Each valid new submission or changed revision queues a message to the configured private Telegram chat. The moderator receives the submitted JSON as an attachment, with **Accept** and **Hide** buttons. Accept makes that revision visible; Hide keeps it in SQLite without listing it or serving its bytes. Neither choice applies to a newer revision. Malformed, unauthorized or rate-limited requests are rejected rather than forwarded.
+
+The queue survives outages and restarts. On upgrade, **previously public toys are taken offline and queued**: back up the database first and expect the gallery to repopulate as you review. Already downloaded copies cannot be recalled. Telegram receives a copy of the submission; deleting from the gallery does not delete copies in Telegram.
+
+Withdrawing a share before delivery does not cancel the notification. The queue retains that revision's snapshot until Telegram acknowledges it, then discards the queued copy. Its buttons cannot restore a deleted or superseded share.
+
 Run these as the service user against the same `GALLERY_DB` (e.g. with `docker compose exec`). There is deliberately **no remote admin API**.
+
+Use `/gallery review <toy-uuid>` to take a listing offline and send a fresh decision request, including if you've lost its Telegram message. Use `remove` only for intentional permanent removal.
 
 ```sh
 /gallery reports                         # newline-delimited JSON, including toy IDs and reasons
