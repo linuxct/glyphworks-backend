@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -27,20 +28,90 @@ func TestCatalogKeysetPages(t *testing.T) {
 		}
 		want[i] = catalogToy{ID: id, ReviewID: n.ID, Title: title, Kind: "toy", Owner: owners[i%2], Status: status}
 	}
-	page := func(filter, after string, items []catalogToy, more bool) {
+	page := func(filter, cursor string, backwards bool, items []catalogToy, prev, next bool) {
 		t.Helper()
-		got, err := catalogPage(t.Context(), a.db, filter, after)
-		if err != nil || got.more != more || !slices.Equal(got.items, items) {
-			t.Fatalf("%s after %q: %+v, err=%v; want %+v, more=%v", filter, after, got, err, items, more)
+		got, err := catalogPage(t.Context(), a.db, filter, cursor, backwards)
+		if err != nil || got.hasPrev != prev || got.hasNext != next || !slices.Equal(got.items, items) {
+			t.Fatalf("%s cursor %q backwards=%v: %+v, err=%v; want %+v, prev=%v next=%v", filter, cursor, backwards, got, err, items, prev, next)
 		}
 	}
-	page("all", "", want[:6], true)
-	page("all", want[0].ID, want[1:], false) // An exactly full last page has no successor.
-	page("approved", want[1].ID, []catalogToy{want[4]}, false)
-	// A previously issued cursor still works after its row disappears.
+	page("all", "", false, want[:6], false, true)
+	page("all", want[5].ID, false, want[6:], true, false)
+	page("all", want[6].ID, true, want[:6], false, true)
+	page("all", want[0].ID, false, want[1:], true, false) // An exactly full last page has no successor.
+	page("approved", want[1].ID, false, []catalogToy{want[4]}, true, false)
+	page("approved", want[4].ID, true, []catalogToy{want[1]}, false, true)
+	// A previously issued cursor still works in either direction after its row disappears.
 	g.call("DELETE", "toys/"+want[5].ID, tokens[5%2], "", 204, "")
-	page("all", want[5].ID, want[6:], false)
-	page("all", want[6].ID, nil, false)
+	page("all", want[5].ID, false, want[6:], true, false)
+	page("all", want[5].ID, true, want[:5], false, true)
+	page("hidden", want[5].ID, true, []catalogToy{want[2]}, false, false)
+	page("all", want[6].ID, false, nil, true, false)
+	page("all", want[0].ID, true, nil, false, true)
+}
+
+func wantCatalogTotals(t *testing.T, db *sql.DB, pending, approved, hidden int) {
+	t.Helper()
+	page, err := catalogPage(t.Context(), db, "all", "", false)
+	if err != nil || page.pending != pending || page.approved != approved || page.hidden != hidden {
+		t.Fatalf("catalog totals (pending, approved, hidden): (%d, %d, %d), err=%v; want (%d, %d, %d)", page.pending, page.approved, page.hidden, err, pending, approved, hidden)
+	}
+}
+
+func TestCatalogMigrationWithSparseApprovals(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "v2.db")
+	legacy, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	exec := func(stmt string, args ...any) {
+		t.Helper()
+		if _, err := legacy.Exec(stmt, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(authSchema + toySchema + moderationSchema + `
+PRAGMA user_version=2;
+INSERT INTO owners(id,recovery_hash) VALUES('owner',X'00');
+WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<6000)
+INSERT INTO toys(id,user_id,title,kind,toy,created_at,review_id,moderation_status)
+SELECT printf('00000000-0000-4000-8000-%012d',i), 'owner','Legacy','toy','{}',i,printf('%032x',i),
+       CASE WHEN i%100=0 THEN 'approved' WHEN i%2=0 THEN 'hidden' ELSE 'pending' END FROM seq;`)
+	a := openGalleryAt(t, file)
+	wantCatalogTotals(t, a.db, 3000, 60, 2940)
+
+	id := func(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+	approvedPage := func(cursor int, backwards, prev, next bool, ids ...int) {
+		t.Helper()
+		page, err := catalogPage(t.Context(), a.db, "approved", id(cursor), backwards)
+		if err != nil || len(page.items) != len(ids) || page.hasPrev != prev || page.hasNext != next {
+			t.Fatalf("cursor %d backwards=%v: %+v, err=%v; want %v, prev=%v next=%v", cursor, backwards, page, err, ids, prev, next)
+		}
+		for i, n := range ids {
+			if item := page.items[i]; item.ID != id(n) || item.Status != "approved" {
+				t.Fatalf("item %d: %+v; want approved %s", i, item, id(n))
+			}
+		}
+	}
+	approvedPage(5300, false, true, true, 5400, 5500, 5600, 5700, 5800, 5900)
+	approvedPage(5400, true, true, true, 4800, 4900, 5000, 5100, 5200, 5300)
+	approvedPage(5400, false, true, false, 5500, 5600, 5700, 5800, 5900, 6000)
+	approvedPage(700, true, false, true, 100, 200, 300, 400, 500, 600)
+
+	// Writes through the still-open legacy connection know nothing about counts.
+	exec(`INSERT INTO toys(id,user_id,title,kind,toy,created_at,review_id) VALUES(?,'owner','New','toy','{}',0,?)`, id(6001), fmt.Sprintf("%032x", 6001))
+	wantCatalogTotals(t, a.db, 3001, 60, 2940)
+	exec(`UPDATE toys SET moderation_status='approved' WHERE id=?`, id(6001))
+	wantCatalogTotals(t, a.db, 3000, 61, 2940)
+	exec(`DELETE FROM toys WHERE id=?`, id(2))
+	wantCatalogTotals(t, a.db, 3000, 61, 2939)
+	if err := a.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = openGalleryAt(t, file)
+	wantCatalogTotals(t, a.db, 3000, 61, 2939)
+	approvedPage(5600, false, true, false, 5700, 5800, 5900, 6000, 6001)
 }
 
 func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
@@ -106,7 +177,7 @@ func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
 	for _, action := range []string{"enable", "disable", "delete"} {
 		change(first.ID, "pending", action, false)
 	}
-	page, err := catalogPage(ctx, a.db, "all", "")
+	page, err := catalogPage(ctx, a.db, "all", "", false)
 	if err != nil || len(page.items) != 1 {
 		t.Fatalf("current revision missing: %+v (%v)", page, err)
 	}
@@ -130,6 +201,7 @@ func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
 	if changed, err := catalogChange(ctx, a.db, review, "approved", "delete"); changed || err == nil {
 		t.Fatalf("failed purge: changed=%v, err=%v", changed, err)
 	}
+	wantCatalogTotals(t, a.db, 1, 1, 0)
 	public(sampleGalleryToy)
 	g.call("POST", path+"/reports", reporter, `{"reason":"broken"}`, 409, "already_reported")
 	if _, err := a.db.Exec(`DROP TRIGGER reject_purge`); err != nil {
@@ -137,6 +209,7 @@ func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
 	}
 	change(review, "approved", "delete", true)
 	change(review, "approved", "delete", false)
+	wantCatalogTotals(t, a.db, 1, 0, 0)
 	gone(review)
 	private()
 	if rows := g.rows("toys/mine", owner); len(rows) != 1 || rows[0].ID != other {

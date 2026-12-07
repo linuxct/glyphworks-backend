@@ -89,9 +89,16 @@ func migrate(db *sql.DB) error {
 	default:
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
-	// Additive index: allow rollback to a v2 binary without touching moderation decisions.
-	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS toys_moderation_catalog ON toys(moderation_status,id)`); err != nil {
+	// Remain compatible with v2 writers. The table, backfill, and triggers
+	// are installed atomically, so table presence marks a finished migration.
+	var hasTotals bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog_totals')`).Scan(&hasTotals); err != nil {
 		return err
+	}
+	if !hasTotals {
+		if _, err := tx.Exec(catalogSchema); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

@@ -21,9 +21,10 @@ import (
 )
 
 type telegramModerator struct {
-	baseURL string
-	chatID  int64 // A positive private chat ID is also the moderator's Telegram user ID.
-	client  *http.Client
+	baseURL  string
+	chatID   int64 // A positive private chat ID is also the moderator's Telegram user ID.
+	client   *http.Client
+	username string // getMe result; only the polling goroutine builds catalog pages.
 }
 
 func newTelegramModerator(token string, chatID int64) *telegramModerator {
@@ -260,10 +261,8 @@ func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
 						break // Do not acknowledge this update until its DB write succeeds.
 					}
 				} else if msg := u.Message; msg != nil && m.authorized(msg.From, *msg) {
-					if filter := catalogCommand(msg.Text); filter != "" {
-						if err = m.showCatalog(ctx, db, 0, filter, ""); err != nil {
-							break
-						}
+					if err = m.catalogCommandMessage(ctx, db, msg.Text); err != nil {
+						break
 					}
 				}
 				offset = u.ID + 1

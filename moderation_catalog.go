@@ -4,9 +4,40 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 )
 
 const catalogPageSize = 6
+
+// Keep counts in SQLite so all writers, including older v2 binaries, update
+// them in the same transaction as the toy. Migration seeds them exactly once.
+const catalogSchema = `
+CREATE INDEX IF NOT EXISTS toys_moderation_catalog ON toys(moderation_status,id);
+CREATE TABLE catalog_totals (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  pending INTEGER NOT NULL,
+  approved INTEGER NOT NULL,
+  hidden INTEGER NOT NULL
+);
+INSERT INTO catalog_totals
+SELECT 1, count(*) FILTER (WHERE moderation_status='pending'),
+          count(*) FILTER (WHERE moderation_status='approved'),
+          count(*) FILTER (WHERE moderation_status='hidden') FROM toys;
+CREATE TRIGGER catalog_toy_insert AFTER INSERT ON toys BEGIN
+  UPDATE catalog_totals SET pending=pending+(NEW.moderation_status='pending'),
+    approved=approved+(NEW.moderation_status='approved'), hidden=hidden+(NEW.moderation_status='hidden');
+END;
+CREATE TRIGGER catalog_toy_delete AFTER DELETE ON toys BEGIN
+  UPDATE catalog_totals SET pending=pending-(OLD.moderation_status='pending'),
+    approved=approved-(OLD.moderation_status='approved'), hidden=hidden-(OLD.moderation_status='hidden');
+END;
+CREATE TRIGGER catalog_toy_status AFTER UPDATE OF moderation_status ON toys
+WHEN OLD.moderation_status<>NEW.moderation_status BEGIN
+  UPDATE catalog_totals SET pending=pending-(OLD.moderation_status='pending')+(NEW.moderation_status='pending'),
+    approved=approved-(OLD.moderation_status='approved')+(NEW.moderation_status='approved'),
+    hidden=hidden-(OLD.moderation_status='hidden')+(NEW.moderation_status='hidden');
+END;
+`
 
 type catalogToy struct {
 	ID, ReviewID, Title, Kind, Owner, Status string
@@ -22,7 +53,7 @@ func scanCatalogToy(row interface{ Scan(...any) error }) (catalogToy, error) {
 
 type catalogListing struct {
 	items                     []catalogToy
-	more                      bool
+	hasPrev, hasNext          bool
 	pending, approved, hidden int
 }
 
@@ -30,7 +61,7 @@ func validCatalogFilter(filter string) bool {
 	return filter == "all" || filter == "pending" || filter == "approved" || filter == "hidden"
 }
 
-func catalogPage(ctx context.Context, db *sql.DB, filter, after string) (catalogListing, error) {
+func catalogPage(ctx context.Context, db *sql.DB, filter, cursor string, backwards bool) (catalogListing, error) {
 	var page catalogListing
 	// A racing decision must not put a toy in this page but leave it out of the totals.
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -38,19 +69,33 @@ func catalogPage(ctx context.Context, db *sql.DB, filter, after string) (catalog
 		return page, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE moderation_status='pending'),
-		count(*) FILTER (WHERE moderation_status='approved'), count(*) FILTER (WHERE moderation_status='hidden')
-		FROM toys`).Scan(&page.pending, &page.approved, &page.hidden)
+	err = tx.QueryRowContext(ctx, `SELECT pending,approved,hidden FROM catalog_totals`).Scan(&page.pending, &page.approved, &page.hidden)
 	if err != nil {
 		return page, err
 	}
-	query := catalogSelect + ` WHERE id>?`
-	args := []any{after}
+	where, and := "", " WHERE "
+	args := make([]any, 0, 3)
 	if filter != "all" {
-		query += ` AND moderation_status=?`
+		where, and = " WHERE moderation_status=?", " AND "
 		args = append(args, filter)
 	}
-	rows, err := tx.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, append(args, catalogPageSize+1)...)
+	order, seek, opposite := "ASC", ">", "<="
+	near, far := &page.hasPrev, &page.hasNext
+	if backwards {
+		order, seek, opposite = "DESC", "<", ">="
+		near, far = &page.hasNext, &page.hasPrev
+	}
+	if cursor != "" {
+		args = append(args, cursor)
+		where += and + "id"
+		// The anchor (or even its whole page) may have disappeared. One
+		// index seek tells us whether navigation back still has a destination.
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM toys`+where+opposite+`?)`, args...).Scan(near); err != nil {
+			return page, err
+		}
+		where += seek + "?"
+	}
+	rows, err := tx.QueryContext(ctx, catalogSelect+where+` ORDER BY id `+order+` LIMIT ?`, append(args, catalogPageSize+1)...)
 	if err != nil {
 		return page, err
 	}
@@ -58,7 +103,7 @@ func catalogPage(ctx context.Context, db *sql.DB, filter, after string) (catalog
 	page.items = make([]catalogToy, 0, catalogPageSize)
 	for rows.Next() {
 		if len(page.items) == catalogPageSize {
-			page.more = true
+			*far = true
 			break
 		}
 		item, err := scanCatalogToy(rows)
@@ -66,6 +111,9 @@ func catalogPage(ctx context.Context, db *sql.DB, filter, after string) (catalog
 			return page, err
 		}
 		page.items = append(page.items, item)
+	}
+	if backwards {
+		slices.Reverse(page.items)
 	}
 	return page, rows.Err()
 }

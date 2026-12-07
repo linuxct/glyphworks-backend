@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -58,6 +59,10 @@ func startCatalogTestBot(t *testing.T, a *app) *catalogTestBot {
 			return
 		}
 		q := catalogTestRequest{strings.TrimPrefix(r.URL.Path, "/botsynthetic/"), r.PostForm, nil}
+		if q.method == "getMe" {
+			io.WriteString(w, `{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"Catalog","username":"catalog_test_bot"}}`)
+			return
+		}
 		if q.method == "sendDocument" {
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
 				t.Error(err)
@@ -121,13 +126,14 @@ type catalogTestButton struct {
 
 type catalogTestView struct {
 	text string
+	mode string
 	rows [][]catalogTestButton
 }
 
 func (v catalogTestView) find(label string) string {
 	for _, row := range v.rows {
 		for _, button := range row {
-			if button.Text == label || (strings.HasPrefix(label, `"`) && strings.Contains(button.Text, label)) {
+			if button.Text == label {
 				return button.Data
 			}
 		}
@@ -144,13 +150,58 @@ func (v catalogTestView) button(t *testing.T, label string) string {
 	return ""
 }
 
+type catalogTestLink struct {
+	title, command, line string
+}
+
+var catalogTestURL = regexp.MustCompile(`^https://t\.me/catalog_test_bot\?start=(toy_[0-9a-f]{32})$`)
+
+func (v catalogTestView) links(t *testing.T) []catalogTestLink {
+	t.Helper()
+	if v.mode != "HTML" {
+		t.Fatalf("catalog parse mode = %q; want HTML", v.mode)
+	}
+	var links []catalogTestLink
+	for line := range strings.SplitSeq(v.text, "\n") {
+		d := xml.NewDecoder(strings.NewReader(line))
+		for {
+			token, err := d.Token()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("invalid markup %q: %v", line, err)
+			}
+			tag, ok := token.(xml.StartElement)
+			if !ok || tag.Name.Local != "a" {
+				continue
+			}
+			var a struct {
+				Href string `xml:"href,attr"`
+				Text string `xml:",chardata"`
+			}
+			if err := d.DecodeElement(&a, &tag); err != nil {
+				t.Fatal(err)
+			}
+			m := catalogTestURL.FindStringSubmatch(a.Href)
+			if m == nil {
+				t.Fatalf("invalid Telegram item link: %q", a.Href)
+			}
+			links = append(links, catalogTestLink{a.Text, "/start " + m[1], line})
+		}
+	}
+	return links
+}
+
 func catalogFormView(t *testing.T, form url.Values, field string) catalogTestView {
 	t.Helper()
 	var markup struct {
 		Rows [][]catalogTestButton `json:"inline_keyboard"`
 	}
-	if err := json.Unmarshal([]byte(form.Get("reply_markup")), &markup); err != nil {
-		t.Fatal(err)
+	if raw := form.Get("reply_markup"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &markup); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, row := range markup.Rows {
 		for _, button := range row {
@@ -159,7 +210,7 @@ func catalogFormView(t *testing.T, form url.Values, field string) catalogTestVie
 			}
 		}
 	}
-	return catalogTestView{form.Get(field), markup.Rows}
+	return catalogTestView{text: form.Get(field), rows: markup.Rows, mode: form.Get("parse_mode")}
 }
 
 // Empty data sends /list, a slash sends a command, otherwise press a button.
@@ -202,7 +253,7 @@ func (b *catalogTestBot) interactWithMessage(sender catalogTestSender, data stri
 			if !command && !answered {
 				t.Fatalf("button press %s not acknowledged", pressID)
 			}
-			if sender == catalogTestPrivate && view.text == "" {
+			if sender == catalogTestPrivate && view.text == "" && !strings.HasPrefix(text, "/start") {
 				t.Fatalf("no catalog view after update %d", b.update)
 			}
 			return view
@@ -237,34 +288,48 @@ func TestTelegramCatalogPrivatePagination(t *testing.T) {
 		g.register(token, strings.Repeat([]string{"A", "B", "C"}[i], 24))
 	}
 	id := func(i int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", i) }
-	title := func(i int) string { return fmt.Sprintf("Entry %d", i) }
+	title := func(i int) string {
+		if i == 1 {
+			return `A <b>toy</b> & "friends"`
+		}
+		return fmt.Sprintf("Entry %d", i)
+	}
 	const count = 13
 	var reviews [count + 1]string
+	var statuses [count + 1]string
 	var notification reviewNotice
 	for i := count; i >= 1; i-- { // Insertion order intentionally opposes catalog order.
 		g.call("POST", "toys", owners[i%len(owners)], toyBody(id(i), title(i), "animation", sampleGalleryToy), 201, "")
 		n := takeReviewForTest(t, a.db)
 		reviews[i] = n.ID
+		statuses[i] = "pending"
 		if i == 2 {
 			wantReviewDecision(t, a.db, n.ID, "hidden", true)
+			statuses[i] = "hidden"
 		} else if i == 7 {
 			notification = n
 		}
 	}
 	checkPage := func(v catalogTestView, want ...int) {
 		t.Helper()
-		var result []int
-		for _, row := range v.rows {
-			for _, button := range row {
-				for i := 1; i <= count; i++ {
-					if strings.Contains(button.Text, strconv.Quote(title(i))) {
-						result = append(result, i)
-					}
-				}
+		links := v.links(t)
+		if len(links) != len(want) {
+			t.Fatalf("listed %+v; want %v", links, want)
+		}
+		for pos, i := range want {
+			link := links[pos]
+			if link.title != title(i) || link.command != "/start toy_"+reviews[i] || !strings.Contains(strings.ToLower(link.line), statuses[i]) {
+				t.Fatalf("unexpected link at %d: %+v; want %q (%s) for review %s", pos, link, title(i), statuses[i], reviews[i])
 			}
 		}
-		if !slices.Equal(result, want) {
-			t.Fatalf("listed %v; want %v", result, want)
+		for _, row := range v.rows {
+			for _, button := range row {
+				switch button.Text {
+				case "All", "Pending", "Approved", "Hidden", "First page", "Previous", "Next":
+				default:
+					t.Fatalf("unexpected list button: %+v", button)
+				}
+			}
 		}
 	}
 	b := startCatalogTestBot(t, a)
@@ -286,6 +351,7 @@ func TestTelegramCatalogPrivatePagination(t *testing.T) {
 	// Six earlier decisions plus a press on the actual upload's Accept button.
 	for i := 8; i <= count; i++ {
 		wantReviewDecision(t, a.db, reviews[i], "approved", true)
+		statuses[i] = "approved"
 	}
 	if err := b.m.send(t.Context(), &notification); err != nil {
 		t.Fatal(err)
@@ -299,6 +365,11 @@ func TestTelegramCatalogPrivatePagination(t *testing.T) {
 	if doc := g.call("GET", "toys/"+id(7), "", "", 200, ""); string(doc) != sampleGalleryToy {
 		t.Fatalf("accepted document changed: %s", doc)
 	}
+	statuses[7] = "approved"
+	second := press(page.button(t, "Next"))
+	third := press(second.button(t, "Next"))
+	checkPage(third, 13)
+	checkPage(press(third.button(t, "Previous")), 7, 8, 9, 10, 11, 12)
 	page = press(empty.button(t, "All"))
 	checkPage(page, 1, 2, 3, 4, 5, 6)
 	const totals = "Pending: 5 · Approved: 7 · Hidden: 1"
@@ -313,19 +384,25 @@ func TestTelegramCatalogPrivatePagination(t *testing.T) {
 	if last.find("Next") != "" || !strings.Contains(last.text, totals) {
 		t.Fatalf("unexpected last approved page: %+v", last)
 	}
+	checkPage(press(last.button(t, "Previous")), 7, 8, 9, 10, 11, 12)
 	checkPage(press(last.button(t, "First page")), 7, 8, 9, 10, 11, 12)
 	checkPage(press(last.button(t, "Pending")), 1, 3, 4, 5, 6)
 	checkPage(press(last.button(t, "Hidden")), 2)
 	// An old unfiltered Next must still work when a row before its cursor disappears.
 	g.call("DELETE", "toys/"+id(1), owners[1], "", 204, "")
 	checkPage(press("list:"+id(6)), 7, 8, 9, 10, 11, 12)
-	detail := press(last.button(t, strconv.Quote(title(13))))
+	detail := press(last.links(t)[0].command)
+	legacy := press("item:" + reviews[13])
+	if legacy.text != detail.text {
+		t.Fatalf("old item callback and deep link opened different details: %q vs %q", legacy.text, detail.text)
+	}
 	for _, field := range []string{title(13), id(13), "animation", "approved"} {
 		if !strings.Contains(detail.text, field) {
 			t.Fatalf("detail missing %q: %s", field, detail.text)
 		}
 	}
 	detail = press(detail.button(t, "Disable"))
+	statuses[13] = "hidden"
 	g.call("GET", "toys/"+id(13), "", "", 404, "not_found")
 	page = press(detail.button(t, "List"))
 	checkPage(page, 2, 3, 4, 5, 6, 7)
@@ -369,10 +446,27 @@ func TestTelegramCatalogModeration(t *testing.T) {
 	}
 	b := startCatalogTestBot(t, a)
 	press := func(data string) catalogTestView { return b.interact(catalogTestPrivate, data) }
-	selectToy := func(page catalogTestView) catalogTestView { return press(page.button(t, strconv.Quote(title))) }
-	pending := selectToy(press(""))
+	itemCommand := func(page catalogTestView) string {
+		t.Helper()
+		links := page.links(t)
+		if len(links) != 1 || links[0].title != title {
+			t.Fatalf("expected one link to %q, got %+v", title, links)
+		}
+		return links[0].command
+	}
+	selectToy := func(page catalogTestView) catalogTestView { return press(itemCommand(page)) }
+	start := itemCommand(press(""))
+	for _, invalid := range []string{"/start", "/start toy_", "/start toy_bad", start + " extra"} {
+		v := press(invalid)
+		if v.text != "" || len(v.rows) != 0 {
+			t.Fatalf("invalid link %q unexpectedly opened %+v", invalid, v)
+		}
+		state("pending")
+	}
+	pending := press(start)
 	enable := pending.button(t, "Enable")
 	for _, sender := range catalogTestDenied {
+		b.interact(sender, start)
 		b.interact(sender, enable)
 		state("pending")
 	}
@@ -405,9 +499,15 @@ func TestTelegramCatalogModeration(t *testing.T) {
 		g.call("PUT", path, token, fmt.Sprintf(`{"title":%q,"kind":"toy","toy":%s}`, title, doc), 200, "")
 	}
 	edit(`{"v":1}`)
-	pending = selectToy(press(""))
+	oldLink := itemCommand(press(""))
+	pending = press(oldLink)
 	staleRevision := press(pending.button(t, "Delete")).button(t, "Confirm delete")
 	edit(sampleGalleryToy)
+	gone := press(oldLink)
+	if gone.text == "" || strings.Contains(gone.text, title) || strings.Contains(gone.text, id) || gone.find("Enable") != "" || gone.find("Delete") != "" {
+		t.Fatalf("stale revision opened detail or actions: %+v", gone)
+	}
+	state("pending")
 	page = press(staleRevision)
 	state("pending")
 	pending = selectToy(page)
@@ -416,7 +516,7 @@ func TestTelegramCatalogModeration(t *testing.T) {
 	state("hidden")
 	page = press(confirm.button(t, "Confirm delete"))
 	state("deleted")
-	if page.find(strconv.Quote(title)) != "" || press("").find(strconv.Quote(title)) != "" {
+	if len(page.links(t)) != 0 || len(press("").links(t)) != 0 {
 		t.Fatal("deleted submission still appears in the moderator catalog")
 	}
 }
