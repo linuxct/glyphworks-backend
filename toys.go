@@ -42,6 +42,21 @@ CREATE TABLE IF NOT EXISTS toy_creations (
 CREATE INDEX IF NOT EXISTS toy_creations_owner ON toy_creations(user_id, created_at);
 `
 
+// Earlier clients sent a random publication UUID, not their local file ID.
+// Leave those sources unknown until the owner explicitly replaces the listing.
+const sourceSchema = `
+ALTER TABLE toys ADD COLUMN source_id TEXT;
+CREATE UNIQUE INDEX toys_source ON toys(user_id,kind,source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX toys_legacy_match ON toys(user_id,kind,title) WHERE source_id IS NULL;
+ALTER TABLE toys ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
+UPDATE toys SET instance_id=lower(hex(randomblob(16)));
+CREATE TRIGGER toys_new_instance AFTER INSERT ON toys BEGIN
+  UPDATE toys SET instance_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
+END;
+`
+
+const instanceHeader = "X-GlyphWorks-Instance"
+
 func (a *app) toyRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /v1/toys", endpoint(a.listToys))
 	m.HandleFunc("GET /v1/toys/mine", endpoint(a.myToys))
@@ -60,14 +75,16 @@ type toyListing struct {
 	Kind             string `json:"kind"`
 	CreatedAt        string `json:"created_at"`
 	ModerationStatus string `json:"moderation_status,omitempty"`
+	SourceID         string `json:"source_id,omitempty"`
+	InstanceID       string `json:"instance_id"`
 }
 
-const toyListings = `SELECT t.id,t.user_id,t.title,coalesce(o.username,''),t.kind,t.created_at,t.moderation_status FROM toys t JOIN owners o ON o.id=t.user_id`
+const toyListings = `SELECT t.id,t.user_id,t.title,coalesce(o.username,''),t.kind,t.created_at,t.moderation_status,coalesce(t.source_id,''),t.instance_id FROM toys t JOIN owners o ON o.id=t.user_id`
 
 func scanToy(row interface{ Scan(...any) error }) (toyListing, error) {
 	var t toyListing
 	var stamp int64
-	err := row.Scan(&t.ID, &t.UserID, &t.Title, &t.Author, &t.Kind, &stamp, &t.ModerationStatus)
+	err := row.Scan(&t.ID, &t.UserID, &t.Title, &t.Author, &t.Kind, &stamp, &t.ModerationStatus, &t.SourceID, &t.InstanceID)
 	if err == nil {
 		t.CreatedAt = time.Unix(stamp, 0).UTC().Format(time.RFC3339)
 	}
@@ -122,6 +139,14 @@ func (a *app) toyPage(w http.ResponseWriter, r *http.Request, mine bool) error {
 		base, max = 100, 100
 		where = append(where, "t.user_id=?")
 		args = append(args, owner)
+		if params.Has("source_id") {
+			source := params.Get("source_id")
+			if !sourceIDPattern.MatchString(source) {
+				return problem(400, "invalid")
+			}
+			where = append(where, "t.source_id=?")
+			args = append(args, source)
+		}
 	} else {
 		where = append(where, "t.moderation_status='approved'")
 	}
@@ -160,6 +185,7 @@ func (a *app) toyPage(w http.ResponseWriter, r *http.Request, mine bool) error {
 		}
 		if !mine {
 			item.ModerationStatus = ""
+			item.SourceID = ""
 		}
 		items = append(items, item)
 	}
@@ -180,7 +206,7 @@ func (a *app) getToy(w http.ResponseWriter, r *http.Request) error {
 		return problem(400, "invalid")
 	}
 	var raw []byte
-	err := a.db.QueryRowContext(r.Context(), `SELECT toy FROM toys WHERE id=? AND moderation_status='approved'`, id).Scan(&raw)
+	err := a.db.QueryRowContext(r.Context(), `SELECT toy FROM toys WHERE id=? AND moderation_status='approved' AND (?2='' OR instance_id=?2)`, id, r.Header.Get(instanceHeader)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return problem(404, "not_found")
 	}
@@ -195,10 +221,13 @@ func (a *app) getToy(w http.ResponseWriter, r *http.Request) error {
 }
 
 type toyContent struct {
-	Title string          `json:"title"`
-	Kind  string          `json:"kind"`
-	Toy   json.RawMessage `json:"toy"`
+	Title    string          `json:"title"`
+	Kind     string          `json:"kind"`
+	Toy      json.RawMessage `json:"toy"`
+	SourceID *string         `json:"source_id"`
 }
+
+var sourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func validToyKind(kind string) bool { return kind == "toy" || kind == "animation" }
 
@@ -207,7 +236,7 @@ func boundedToyText(s string, max int) bool {
 }
 
 func (c toyContent) valid() bool {
-	return boundedToyText(c.Title, 48) && validToyKind(c.Kind) && validToyDocument(c.Toy)
+	return boundedToyText(c.Title, 48) && validToyKind(c.Kind) && (c.SourceID == nil || sourceIDPattern.MatchString(*c.SourceID)) && validToyDocument(c.Toy)
 }
 
 var toyResourceName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
@@ -368,6 +397,36 @@ func (a *app) toyOwner(r *http.Request, tx *sql.Tx) (string, error) {
 	return owner, err
 }
 
+// Called under BEGIN IMMEDIATE; check before debiting quota. The unique index
+// also protects the invariant against other writers.
+func checkSource(r *http.Request, tx *sql.Tx, owner, id string, body toyContent) error {
+	if body.SourceID == nil {
+		return nil
+	}
+	var exists bool
+	if err := tx.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM toys WHERE user_id=? AND kind=? AND source_id=? AND id<>?)`, owner, body.Kind, *body.SourceID, id).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return problem(409, "already_shared")
+	}
+	return nil
+}
+
+// Old submissions have no local ID. Only reject a new create if the owner,
+// kind, title AND entire JSON document match. Compare JSON tree nodes by
+// path (including array index), type and scalar value rather than wire spelling:
+// object key order, whitespace, string escapes and equivalent numbers can vary.
+const legacyDuplicate = `SELECT EXISTS(
+ SELECT 1 FROM toys AS t WHERE user_id=?1 AND kind=?2 AND title=?3 AND source_id IS NULL
+ AND (toy=?4 OR NOT EXISTS(
+   SELECT 1 FROM (
+     SELECT fullkey,type,atom,1 AS side FROM json_tree(t.toy)
+     UNION ALL SELECT fullkey,type,atom,-1 FROM json_tree(?4)
+   ) GROUP BY fullkey,CASE type WHEN 'real' THEN 'integer' ELSE type END,atom
+   HAVING sum(side)<>0
+ )))`
+
 func (a *app) publishToy(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
 		ID string `json:"id"`
@@ -389,7 +448,7 @@ func (a *app) publishToy(w http.ResponseWriter, r *http.Request) error {
 		}
 		raw := string(body.Toy)
 		var same bool
-		err = tx.QueryRowContext(ctx, `SELECT user_id=? AND title=? AND kind=? AND toy=? FROM toys WHERE id=?`, owner, body.Title, body.Kind, raw, body.ID).Scan(&same)
+		err = tx.QueryRowContext(ctx, `SELECT user_id=? AND title=? AND kind=? AND toy=? AND source_id IS ? FROM toys WHERE id=?`, owner, body.Title, body.Kind, raw, body.SourceID, body.ID).Scan(&same)
 		switch {
 		case err == nil:
 			if !same {
@@ -397,11 +456,21 @@ func (a *app) publishToy(w http.ResponseWriter, r *http.Request) error {
 			}
 			status = 200
 		case errors.Is(err, sql.ErrNoRows):
+			if err := checkSource(r, tx, owner, body.ID, body.toyContent); err != nil {
+				return err
+			}
+			var duplicate bool
+			if err := tx.QueryRowContext(ctx, legacyDuplicate, owner, body.Kind, body.Title, raw).Scan(&duplicate); err != nil {
+				return err
+			}
+			if duplicate {
+				return problem(409, "already_shared")
+			}
 			now := time.Now().Unix()
 			if err := debitSubmission(ctx, tx, owner, false, now); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO toys(id,user_id,title,kind,toy,created_at) VALUES(?,?,?,?,?,?)`, body.ID, owner, body.Title, body.Kind, raw, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO toys(id,user_id,title,kind,toy,created_at,source_id) VALUES(?,?,?,?,?,?,?)`, body.ID, owner, body.Title, body.Kind, raw, now, body.SourceID); err != nil {
 				return err
 			}
 			if err := enqueueReview(ctx, tx, body.ID); err != nil {
@@ -445,8 +514,22 @@ func (a *app) updateToy(w http.ResponseWriter, r *http.Request) error {
 		if item.UserID != owner {
 			return problem(403, "forbidden")
 		}
+		if expected := r.Header.Get(instanceHeader); expected != "" && item.InstanceID != expected {
+			return problem(404, "not_found")
+		}
 		if item.Kind != body.Kind {
 			return problem(409, "conflict")
+		}
+		// Old PUTs preserve the binding. An explicit replacement can bind a
+		// legacy publication, or change which local file the listing represents.
+		if body.SourceID != nil && *body.SourceID != item.SourceID {
+			if err := checkSource(r, tx, owner, id, body); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE toys SET source_id=? WHERE id=?`, *body.SourceID, id); err != nil {
+				return err
+			}
+			item.SourceID = *body.SourceID
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE toys SET title=?1,toy=?2 WHERE id=?3 AND (title<>?1 OR toy<>?2)`, body.Title, string(body.Toy), id)
 		if err != nil {
@@ -479,8 +562,8 @@ func (a *app) deleteToy(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		var publisher string
-		err = tx.QueryRowContext(ctx, `SELECT user_id FROM toys WHERE id=?`, id).Scan(&publisher)
+		var publisher, instance string
+		err = tx.QueryRowContext(ctx, `SELECT user_id,instance_id FROM toys WHERE id=?`, id).Scan(&publisher, &instance)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -489,6 +572,9 @@ func (a *app) deleteToy(w http.ResponseWriter, r *http.Request) error {
 		}
 		if publisher != owner {
 			return problem(403, "forbidden")
+		}
+		if expected := r.Header.Get(instanceHeader); expected != "" && instance != expected {
+			return problem(404, "not_found")
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM toys WHERE id=?`, id)
 		return err
@@ -517,7 +603,7 @@ func (a *app) reportToy(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		var present bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM toys WHERE id=? AND moderation_status='approved')`, id).Scan(&present); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM toys WHERE id=? AND moderation_status='approved' AND (?2='' OR instance_id=?2))`, id, r.Header.Get(instanceHeader)).Scan(&present); err != nil {
 			return err
 		}
 		if !present {

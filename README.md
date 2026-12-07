@@ -51,9 +51,13 @@ Requests with a body use `Content-Type: application/json`. Private routes take `
 | `GET /v1/profile`, `PUT /v1/profile` | Read or change your publisher `username`. Names are case-insensitively unique. |
 | `GET /v1/toys` | Public, **approved only**, newest first. Optional `q`, `kind`, `limit`, `offset`. |
 | `GET /v1/toys/mine`, `GET /v1/toys/{id}` | A publisher's own listings include `moderation_status` (`pending`, `approved`, `hidden`). The public document endpoint returns 404 for pending/hidden IDs, even if the caller knows the UUID. |
-| `POST /v1/toys` | Submit `{id, title, kind, toy}`. The response is a receipt, **not publication**. An identical create replay by the same owner does not send another review. |
-| `PUT /v1/toys/{id}`, `DELETE /v1/toys/{id}` | Owner-only replace (`{title,kind,toy}`) or delete. A changed revision takes the listing offline and needs a fresh review. |
+| `POST /v1/toys` | Submit `{id, title, kind, toy, source_id}`. `id` is a new publication UUID; `source_id` is the stable local file ID (1–64 ASCII letters, digits, `_`, `-`). The receipt is **not publication**. An identical create replay does not send another review. |
+| `PUT /v1/toys/{id}`, `DELETE /v1/toys/{id}` | Owner-only replace (`{title,kind,toy,source_id}`) or delete. A changed revision takes the listing offline and needs a fresh review. |
 | `POST /v1/toys/{id}/reports` | Report an approved share (`{reason}`); once per signed-in account and toy. |
+
+An owner can have only one submission per `(kind, source_id)`, including pending and hidden submissions. A duplicate create returns `409 already_shared`; explicitly update the existing listing instead. Deletion frees the source, not its quota debit. `source_id` is private to the publisher, and `/mine` accepts an exact `source_id` filter.
+
+Older clients may omit `source_id`. For existing unlinked listings, a fresh upload with the same owner, kind, title **and complete document** is refused. Renamed or edited pre-upgrade sources cannot be automatically linked. Explicitly replacing an old listing binds its selected source. Listings include an opaque `instance_id`: send it in `X-GlyphWorks-Instance` on document reads, edits, deletes and reports so a stale action cannot address a recreated UUID.
 
 Guardrails are enforced on the server: five new shares per owner per rolling 24 hours (deleting one does not refund it), size limits, and a seven-day cooldown between ownership transfers. Recovery codes have 120 bits of entropy in the app. A lost session **and** lost recovery code cannot be reset by email. Apply request limits at your HTTPS ingress if you run a public gallery. Without Turnstile there is no human-verification service; server limits reduce spam but do not establish that one account equals one person.
 

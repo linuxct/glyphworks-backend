@@ -236,7 +236,7 @@ func TestGalleryConcurrentPublications(t *testing.T) {
 	for range attempts {
 		go func() {
 			<-start
-			results <- g.request("POST", "toys", token, toyBody(newID(), "Toy", "toy", `{"v":1}`))
+			results <- g.request("POST", "toys", token, sourceToy(newID(), "Toy", "toy", newID()))
 		}()
 	}
 	close(start)

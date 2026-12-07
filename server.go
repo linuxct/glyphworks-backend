@@ -82,10 +82,15 @@ func migrate(db *sql.DB) error {
 		if _, err := tx.Exec(moderationSchema); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("PRAGMA user_version=2"); err != nil {
+		fallthrough
+	case 2:
+		if _, err := tx.Exec(sourceSchema); err != nil {
 			return err
 		}
-	case 2:
+		if _, err := tx.Exec("PRAGMA user_version=3"); err != nil {
+			return err
+		}
+	case 3:
 	default:
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
