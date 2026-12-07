@@ -174,24 +174,36 @@ func (m *telegramModerator) send(ctx context.Context, n *reviewNotice) error {
 	return err
 }
 
+type telegramUser struct {
+	ID    int64 `json:"id"`
+	IsBot bool  `json:"is_bot"`
+}
+
+type telegramMessage struct {
+	ID   int64        `json:"message_id"`
+	From telegramUser `json:"from"`
+	Text string       `json:"text"`
+	Chat struct {
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+}
+
+func (m *telegramModerator) authorized(from telegramUser, msg telegramMessage) bool {
+	return !from.IsBot && from.ID == m.chatID && msg.Chat.Type == "private" && msg.Chat.ID == m.chatID
+}
+
 type telegramCallback struct {
-	ID   string `json:"id"`
-	Data string `json:"data"`
-	From struct {
-		ID    int64 `json:"id"`
-		IsBot bool  `json:"is_bot"`
-	} `json:"from"`
-	Message struct {
-		Chat struct {
-			ID   int64  `json:"id"`
-			Type string `json:"type"`
-		} `json:"chat"`
-	} `json:"message"`
+	ID      string          `json:"id"`
+	Data    string          `json:"data"`
+	From    telegramUser    `json:"from"`
+	Message telegramMessage `json:"message"`
 }
 
 type telegramUpdate struct {
 	ID       int64             `json:"update_id"`
 	Callback *telegramCallback `json:"callback_query"`
+	Message  *telegramMessage  `json:"message"`
 }
 
 func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
@@ -201,12 +213,12 @@ func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
 	for ctx.Err() == nil {
 		// Telegram keeps updates for at most 24 hours, and may choose a new,
 		// lower update_id after a week's silence. Never persist an old numeric
-		// watermark. Replay is safe because decisions only apply once per revision.
+		// watermark. Review buttons check the revision; catalog writes also check its status.
 		now := time.Now().UTC()
 		if now.After(expires) {
 			offset = 0
 		}
-		params := url.Values{"timeout": {"30"}, "limit": {"10"}, "allowed_updates": {`["callback_query"]`}, "offset": {strconv.FormatInt(offset, 10)}}
+		params := url.Values{"timeout": {"30"}, "limit": {"10"}, "allowed_updates": {`["message","callback_query"]`}, "offset": {strconv.FormatInt(offset, 10)}}
 		updates, err := telegramCall[[]telegramUpdate](ctx, m, "getUpdates", telegramForm, strings.NewReader(params.Encode()))
 		// Even an unsuccessful request may have acknowledged the previous batch.
 		// An empty response has acknowledged it and should not carry an offset forward.
@@ -217,6 +229,10 @@ func (m *telegramModerator) poll(ctx context.Context, db *sql.DB) {
 				if u.Callback != nil && u.Callback.ID != "" {
 					if err = m.handle(ctx, db, u.Callback); err != nil {
 						break // Do not acknowledge this update until its DB write succeeds.
+					}
+				} else if msg := u.Message; msg != nil && strings.TrimSpace(msg.Text) == "/list" && m.authorized(msg.From, *msg) {
+					if err = m.showCatalog(ctx, db, 0, ""); err != nil {
+						break
 					}
 				}
 				offset = u.ID + 1
@@ -234,7 +250,7 @@ var telegramReviewID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func (m *telegramModerator) handle(ctx context.Context, db *sql.DB, q *telegramCallback) error {
 	text := "Not authorized."
-	if !q.From.IsBot && q.From.ID == m.chatID && q.Message.Chat.Type == "private" && q.Message.Chat.ID == m.chatID {
+	if m.authorized(q.From, q.Message) {
 		action, id, _ := strings.Cut(q.Data, ":")
 		text = "Unknown review action."
 		if (action == "accept" || action == "hide") && telegramReviewID.MatchString(id) {
@@ -249,6 +265,12 @@ func (m *telegramModerator) handle(ctx context.Context, db *sql.DB, q *telegramC
 			}
 			if !changed {
 				text = "Review no longer pending."
+			}
+		} else if q.Message.ID > 0 {
+			var err error
+			text, err = m.catalogCallback(ctx, db, q.Message.ID, action, id)
+			if err != nil {
+				return err
 			}
 		}
 	}

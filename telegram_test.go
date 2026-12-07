@@ -70,8 +70,8 @@ func TestTelegramPrivateReview(t *testing.T) {
 			}
 			io.WriteString(w, `{"ok":true,"result":{"message_id":37}}`)
 		case "/botsynthetic/getUpdates":
-			if r.FormValue("allowed_updates") != `["callback_query"]` || r.FormValue("timeout") == "0" || r.FormValue("timeout") == "" {
-				t.Error("expected a callback-only long poll")
+			if r.FormValue("allowed_updates") != `["message","callback_query"]` || r.FormValue("timeout") == "0" || r.FormValue("timeout") == "" {
+				t.Error("expected a long poll for bot commands and inline buttons")
 			}
 			p := poll{r.FormValue("offset"), make(chan string, 1)}
 			select {

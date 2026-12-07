@@ -65,11 +65,13 @@ Signup and recovery each admit up to 60 attempts per minute across the instance.
 
 Each valid new submission or changed revision queues a message to the configured private Telegram chat. The moderator receives the submitted JSON as an attachment, with **Accept** and **Hide** buttons. Accept makes that revision visible; Hide keeps it in SQLite without listing it or serving its bytes. Neither choice applies to a newer revision. Malformed, unauthorized or rate-limited requests are rejected rather than forwarded.
 
+In that same private bot chat, send **`/list`** to browse every current submission, including pending and hidden ones. Tap **Next** for more, then tap a title. **Enable** publishes that revision; **Disable** hides it without deleting it. **Delete → Confirm delete** permanently removes the submission, its reports and any queued review copies from the gallery database. **Cancel** leaves it unchanged. These controls do not recall messages or downloads, erase backups, or refund submission quotas. If the owner edits a submission while you are reviewing it, reopen it from `/list`.
+
 The queue survives outages and restarts. On upgrade, **previously public toys are taken offline and queued**: back up the database first and expect the gallery to repopulate as you review. Already downloaded copies cannot be recalled. Telegram receives a copy of the submission; deleting from the gallery does not delete copies in Telegram.
 
 Withdrawing a share before delivery does not cancel the notification. The queue retains that revision's snapshot until Telegram acknowledges it, then discards the queued copy. Its buttons cannot restore a deleted or superseded share.
 
-Run these as the service user against the same `GALLERY_DB` (e.g. with `docker compose exec`). There is deliberately **no remote admin API**.
+Run these as the service user against the same `GALLERY_DB` (e.g. with `docker compose exec`). There is deliberately **no HTTP admin API**.
 
 Use `/gallery review <toy-uuid>` to take a listing offline and send a fresh decision request, including if you've lost its Telegram message. Use `remove` only for intentional permanent removal.
 
