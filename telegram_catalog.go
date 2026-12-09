@@ -21,15 +21,18 @@ type catalogButton struct {
 
 type catalogKeyboard [][]catalogButton
 
-func (m *telegramModerator) catalogMessage(ctx context.Context, messageID int64, text string, rows catalogKeyboard, parseMode string) error {
-	markup, err := json.Marshal(struct {
-		Rows catalogKeyboard `json:"inline_keyboard"`
-	}{rows})
-	if err != nil {
-		return err
-	}
+func (m *telegramModerator) textMessage(ctx context.Context, messageID int64, text string, rows catalogKeyboard, parseMode string) error {
 	method := "sendMessage"
-	params := url.Values{"chat_id": {strconv.FormatInt(m.chatID, 10)}, "text": {text}, "reply_markup": {string(markup)}, "link_preview_options": {`{"is_disabled":true}`}}
+	params := url.Values{"chat_id": {strconv.FormatInt(m.chatID, 10)}, "text": {text}, "link_preview_options": {`{"is_disabled":true}`}}
+	if len(rows) != 0 {
+		markup, err := json.Marshal(struct {
+			Rows catalogKeyboard `json:"inline_keyboard"`
+		}{rows})
+		if err != nil {
+			return err
+		}
+		params.Set("reply_markup", string(markup))
+	}
 	if parseMode != "" {
 		params.Set("parse_mode", parseMode)
 	}
@@ -39,7 +42,7 @@ func (m *telegramModerator) catalogMessage(ctx context.Context, messageID int64,
 		method = "editMessageText"
 		params.Set("message_id", strconv.FormatInt(messageID, 10))
 	}
-	_, err = telegramCall[json.RawMessage](ctx, m, method, telegramForm, strings.NewReader(params.Encode()))
+	_, err := telegramCall[json.RawMessage](ctx, m, method, telegramForm, strings.NewReader(params.Encode()))
 	// Replayed edits can already be visible, or the moderator may have deleted the menu.
 	// Telegram rejects both with 400; retrying the update cannot repair the message.
 	var apiErr *telegramError
@@ -120,7 +123,7 @@ func (m *telegramModerator) showCatalog(ctx context.Context, db *sql.DB, message
 			fmt.Fprintf(&body, "\n• <a href=\"%s%s\">%s</a> · %s", prefix, item.ReviewID, html.EscapeString(title), item.Status)
 		}
 	}
-	return m.catalogMessage(ctx, messageID, body.String(), rows, "HTML")
+	return m.textMessage(ctx, messageID, body.String(), rows, "HTML")
 }
 
 func (m *telegramModerator) showCatalogItem(ctx context.Context, messageID int64, item catalogToy, confirm bool) error {
@@ -140,7 +143,7 @@ func (m *telegramModerator) showCatalogItem(ctx context.Context, messageID int64
 		}
 		rows = catalogKeyboard{visibility, {{"Delete", "delete" + guard}, {"List", "list:"}}}
 	}
-	return m.catalogMessage(ctx, messageID, text, rows, "")
+	return m.textMessage(ctx, messageID, text, rows, "")
 }
 
 func (m *telegramModerator) catalogCallback(ctx context.Context, db *sql.DB, messageID int64, action, arg string) (string, error) {
@@ -192,7 +195,7 @@ func (m *telegramModerator) catalogCallback(ctx context.Context, db *sql.DB, mes
 	item, err := catalogItem(ctx, db, review)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && action == "delete" && expected != item.Status) {
 		if messageID == 0 {
-			return stale, m.catalogMessage(ctx, 0, stale, catalogKeyboard{{{"List", "list:all"}}}, "")
+			return stale, m.textMessage(ctx, 0, stale, catalogKeyboard{{{"List", "list:all"}}}, "")
 		}
 		return stale, m.showCatalog(ctx, db, messageID, "all", "", false)
 	}

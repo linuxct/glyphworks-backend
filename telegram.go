@@ -40,7 +40,18 @@ func newTelegramModerator(token string, chatID int64) *telegramModerator {
 
 func (m *telegramModerator) run(ctx context.Context, db *sql.DB) {
 	var workers sync.WaitGroup
-	workers.Go(func() { m.notify(ctx, db) })
+	// Each outbox has its own retry clock. A backlog or failed send in one
+	// must not stop delivery from the other or the handling of bot commands.
+	workers.Go(func() {
+		notifyTelegram(ctx, db, "review notification", nextReview, m.send, func(n *reviewNotice) error {
+			return markReviewSent(ctx, db, n.ID)
+		})
+	})
+	workers.Go(func() {
+		notifyTelegram(ctx, db, "report notification", nextReport, m.sendReport, func(n *reportNotice) error {
+			return markReportSent(ctx, db, n.ID)
+		})
+	})
 	m.poll(ctx, db)
 	workers.Wait()
 }
@@ -127,28 +138,38 @@ func (b *telegramBackoff) retry(ctx context.Context, operation string, err error
 	telegramSleep(ctx, delay)
 }
 
-func (m *telegramModerator) notify(ctx context.Context, db *sql.DB) {
+func notifyTelegram[T any](ctx context.Context, db *sql.DB, operation string,
+	next func(context.Context, *sql.DB) (*T, error), send func(context.Context, *T) error, markSent func(*T) error) {
 	var backoff telegramBackoff
 	for ctx.Err() == nil {
-		n, err := nextReview(ctx, db)
+		n, err := next(ctx, db)
 		if err == nil && n == nil {
 			backoff = 0
 			telegramSleep(ctx, 2*time.Second)
 			continue
 		}
 		if err == nil {
-			err = m.send(ctx, n)
+			err = send(ctx, n)
 		}
 		if err == nil {
-			// Crash before this write: resend the same buttons, never mint a new decision.
-			err = markReviewSent(ctx, db, n.ID)
+			// A crash before this write can replay the notice, not change its revision.
+			err = markSent(n)
 		}
 		if err != nil {
-			backoff.retry(ctx, "notification", err)
+			backoff.retry(ctx, operation, err)
 		} else {
 			backoff = 0
 		}
 	}
+}
+
+func (m *telegramModerator) sendReport(ctx context.Context, n *reportNotice) error {
+	text := fmt.Sprintf("Gallery report\nTitle: %q\nToy ID: %s\nReason: %q", n.Title, n.ToyID, n.Reason)
+	var rows catalogKeyboard
+	if telegramReviewID.MatchString(n.ReviewID) {
+		rows = catalogKeyboard{{{"View submission", "item:" + n.ReviewID}}}
+	}
+	return m.textMessage(ctx, 0, text, rows, "")
 }
 
 func (m *telegramModerator) send(ctx context.Context, n *reviewNotice) error {

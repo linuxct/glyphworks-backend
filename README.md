@@ -34,7 +34,7 @@ GALLERY_ADDR=127.0.0.1:8080 GALLERY_DB="$PWD/data/gallery.db" ./gallery serve
 | `TELEGRAM_BOT_TOKEN` or `TELEGRAM_BOT_TOKEN_FILE` | absent | Secret BotFather token of a dedicated bot. `_FILE` reads a mounted secret instead. |
 | `TELEGRAM_CHAT_ID` or `TELEGRAM_CHAT_ID_FILE` | absent | Secret **positive numeric user ID** of the moderator's private chat with the bot. Not a username, group or channel. |
 
-Set both Telegram secrets to receive submissions. If neither is configured, uploads are still saved and stay private; setting only one is a startup error. [Compose and Kubernetes secret setup](deploy/README.md#private-telegram-moderation).
+Set both Telegram secrets to receive submissions and reports. Without them, the server still saves reports and holds new submissions for review. Setting only one is a startup error. [Compose and Kubernetes secret setup](deploy/README.md#private-telegram-moderation).
 
 Point a GitHub-flavor Android build at `GLYPHWORKS_GALLERY_URL=https://gallery.example.org` (replace the hostname; do **not** append `/v1`). No endpoint is assumed. The Play flavor does not include the gallery. The optional `GLYPHWORKS_TURNSTILE_SITE_KEY` must match the server secret and the hostname registered with Cloudflare. Changing gallery hosts starts a separate identity; this service does not import users or shares from a different backend.
 
@@ -68,6 +68,8 @@ Signup and recovery each admit up to 60 attempts per minute across the instance.
 ## Moderation, backups and restore
 
 Each valid new submission or changed revision queues its JSON attachment in the moderator's private Telegram chat. **Accept** makes that revision public; **Hide** keeps it private in SQLite. When you tap a button, the bot saves the decision first, then removes the buttons and marks the review message with the outcome. An old review cannot approve a replacement or restore a withdrawn submission.
+
+When someone reports a toy, the bot sends the toy title, ID and report reason to the same private chat. A report does not hide the toy or identify the reporter in Telegram. Reports still in the database on upgrade are queued too; users do not need to submit them again. If Telegram is unavailable, delivery retries. A crash after Telegram accepts a message but before SQLite records delivery can produce a duplicate.
 
 Send **`/list`** in that same chat. Each page shows up to six toy titles and their moderation status in the message itself. Tap a title (then **Start** if Telegram prompts) to manage that revision. Use **Previous** and **Next** to browse, or **Approved** (`/list approved`) to filter. The counts cover all pages.
 

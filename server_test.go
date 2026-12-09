@@ -97,6 +97,7 @@ func TestBackupAndModeration(t *testing.T) {
 	if err := listReports(copyDB, &records); err != nil || records.Len() != 0 {
 		t.Fatal("report survived removal", err)
 	}
+	wantNoPendingReport(t, copyDB)
 	// The independent source gallery was not changed by moderation of its restored backup.
 	call(http.MethodGet, "/v1/toys/"+id, "", "", 200)
 }

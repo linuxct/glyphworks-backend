@@ -151,8 +151,8 @@ func deleteCatalogToy(ctx context.Context, db *sql.DB, reviewID, expected string
 		return false, err
 	}
 	defer tx.Rollback()
-	var id string
-	err = tx.QueryRowContext(ctx, `DELETE FROM toys WHERE review_id=? AND moderation_status=? RETURNING id`, reviewID, expected).Scan(&id)
+	var id, instance string
+	err = tx.QueryRowContext(ctx, `DELETE FROM toys WHERE review_id=? AND moderation_status=? RETURNING id,instance_id`, reviewID, expected).Scan(&id, &instance)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -164,8 +164,33 @@ func deleteCatalogToy(ctx context.Context, db *sql.DB, reviewID, expected string
 	if _, err := tx.ExecContext(ctx, `DELETE FROM review_outbox WHERE toy_id=?`, id); err != nil {
 		return false, err
 	}
+	if err := purgeReportNotices(ctx, tx, instance); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// The CLI removes a listing and its reports by ID, without acknowledging any
+// pending submission reviews. Catalog deletion separately purges those reviews.
+func removeToy(ctx context.Context, db *sql.DB, toyID string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var instance string
+	err = tx.QueryRowContext(ctx, `DELETE FROM toys WHERE id=? RETURNING instance_id`, toyID).Scan(&instance)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("toy not found")
+	}
+	if err != nil {
+		return err
+	}
+	if err := purgeReportNotices(ctx, tx, instance); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

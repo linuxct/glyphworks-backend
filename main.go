@@ -87,18 +87,7 @@ func run(args []string) error {
 	case "reports":
 		return listReports(db, os.Stdout)
 	case "remove":
-		res, err := db.Exec("DELETE FROM toys WHERE id=?", args[1])
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return errors.New("toy not found")
-		}
-		return nil
+		return removeToy(context.Background(), db, args[1])
 	case "backup":
 		return backup(db, args[1])
 	}

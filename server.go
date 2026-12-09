@@ -94,15 +94,21 @@ func migrate(db *sql.DB) error {
 	default:
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
-	// Remain compatible with v2 writers. The table, backfill, and triggers
-	// are installed atomically, so table presence marks a finished migration.
-	var hasTotals bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog_totals')`).Scan(&hasTotals); err != nil {
-		return err
-	}
-	if !hasTotals {
-		if _, err := tx.Exec(catalogSchema); err != nil {
+	// Remain compatible with deployed v3 writers. Each additive migration
+	// installs its table, backfill, and triggers atomically. Table presence
+	// (not an empty queue) therefore marks a finished migration.
+	for _, m := range [...]struct{ table, schema string }{
+		{"catalog_totals", catalogSchema},
+		{"report_outbox", reportSchema},
+	} {
+		var installed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, m.table).Scan(&installed); err != nil {
 			return err
+		}
+		if !installed {
+			if _, err := tx.Exec(m.schema); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
