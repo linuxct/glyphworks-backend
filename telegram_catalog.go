@@ -192,7 +192,12 @@ func (m *telegramModerator) catalogCallback(ctx context.Context, db *sql.DB, mes
 		}
 		notice = "Visibility updated."
 	}
-	item, err := catalogItem(ctx, db, review)
+	var document string
+	var download *string
+	if messageID == 0 { // Opening a title from /list, not redrawing its moderation controls.
+		download = &document
+	}
+	item, err := catalogItem(ctx, db, review, download)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && action == "delete" && expected != item.Status) {
 		if messageID == 0 {
 			return stale, m.textMessage(ctx, 0, stale, catalogKeyboard{{{"List", "list:all"}}}, "")
@@ -202,5 +207,11 @@ func (m *telegramModerator) catalogCallback(ctx context.Context, db *sql.DB, mes
 	if err != nil {
 		return "", err
 	}
-	return notice, m.showCatalogItem(ctx, messageID, item, action == "delete")
+	if err := m.showCatalogItem(ctx, messageID, item, action == "delete"); err != nil {
+		return "", err
+	}
+	if download != nil {
+		return notice, m.sendToyDocument(ctx, document, fmt.Sprintf("Title: %q\nToy ID: %s", item.Title, item.ID), "")
+	}
+	return notice, nil
 }

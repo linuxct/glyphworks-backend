@@ -69,9 +69,24 @@ func startCatalogTestBot(t *testing.T, a *app) *catalogTestBot {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			b.uploads <- r.MultipartForm.Value
-			io.WriteString(w, `{"ok":true,"result":{"message_id":37}}`)
-			return
+			q.form = r.MultipartForm.Value
+			if q.form.Get("reply_markup") != "" {
+				b.uploads <- q.form // Submission review, sent outside the command loop.
+				io.WriteString(w, `{"ok":true,"result":{"message_id":37}}`)
+				return
+			}
+			file, header, err := r.FormFile("document")
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer file.Close()
+			data, err := io.ReadAll(file)
+			if err != nil || header.Filename != "toy.json" || header.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("invalid downloadable file %q: %v", header.Filename, err)
+			}
+			q.form.Set("document", string(data))
 		}
 		if q.method == "getUpdates" {
 			q.reply = make(chan string, 1)
@@ -91,7 +106,7 @@ func startCatalogTestBot(t *testing.T, a *app) *catalogTestBot {
 			}
 		case "answerCallbackQuery":
 			io.WriteString(w, `{"ok":true,"result":true}`)
-		case "sendMessage", "editMessageText", "editMessageCaption":
+		case "sendMessage", "editMessageText", "editMessageCaption", "sendDocument":
 			io.WriteString(w, `{"ok":true,"result":{"message_id":37}}`)
 		default:
 			http.NotFound(w, r)
@@ -125,9 +140,10 @@ type catalogTestButton struct {
 }
 
 type catalogTestView struct {
-	text string
-	mode string
-	rows [][]catalogTestButton
+	text     string
+	mode     string
+	rows     [][]catalogTestButton
+	document string
 }
 
 func (v catalogTestView) find(label string) string {
@@ -262,6 +278,13 @@ func (b *catalogTestBot) interactWithMessage(sender catalogTestSender, data stri
 				t.Fatalf("unexpected callback answer %v", q.form)
 			}
 			answered = true
+		case "sendDocument":
+			if sender != catalogTestPrivate || !strings.HasPrefix(text, "/start toy_") || view.find("Delete") == "" ||
+				view.document != "" || q.form.Get("chat_id") != strconv.FormatInt(catalogTestModerator, 10) ||
+				q.form.Get("protect_content") == "true" || q.form.Get("document") == "" {
+				t.Fatalf("unexpected or unsaveable download after %q", data)
+			}
+			view.document = q.form.Get("document")
 		case "editMessageText", "editMessageCaption", "sendMessage":
 			if sender != catalogTestPrivate || q.method != wantMethod || view.text != "" || q.form.Get("chat_id") != strconv.FormatInt(catalogTestModerator, 10) {
 				t.Fatalf("unexpected %s to chat %q for sender %+v", q.method, q.form.Get("chat_id"), sender)
@@ -392,6 +415,9 @@ func TestTelegramCatalogPrivatePagination(t *testing.T) {
 	g.call("DELETE", "toys/"+id(1), owners[1], "", 204, "")
 	checkPage(press("list:"+id(6)), 7, 8, 9, 10, 11, 12)
 	detail := press(last.links(t)[0].command)
+	if detail.document != sampleGalleryToy {
+		t.Fatal("approved animation download differs from its stored document")
+	}
 	legacy := press("item:" + reviews[13])
 	if legacy.text != detail.text {
 		t.Fatalf("old item callback and deep link opened different details: %q vs %q", legacy.text, detail.text)
@@ -464,6 +490,9 @@ func TestTelegramCatalogModeration(t *testing.T) {
 		state("pending")
 	}
 	pending := press(start)
+	if pending.document != sampleGalleryToy || press(start).document != sampleGalleryToy {
+		t.Fatal("opening the same pending toy twice must download its file both times")
+	}
 	enable := pending.button(t, "Enable")
 	for _, sender := range catalogTestDenied {
 		b.interact(sender, start)
@@ -490,6 +519,9 @@ func TestTelegramCatalogModeration(t *testing.T) {
 	page := press(enable) // Old pending button is not a hidden-to-approved action.
 	state("hidden")
 	hidden = selectToy(page)
+	if hidden.document != sampleGalleryToy {
+		t.Fatal("hidden submission did not download in the moderator chat")
+	}
 	press(hidden.button(t, "Enable"))
 	state("approved")
 
@@ -501,6 +533,9 @@ func TestTelegramCatalogModeration(t *testing.T) {
 	edit(`{"v":1}`)
 	oldLink := itemCommand(press(""))
 	pending = press(oldLink)
+	if pending.document != `{"v":1}` {
+		t.Fatal("catalog sent the wrong revision's file")
+	}
 	staleRevision := press(pending.button(t, "Delete")).button(t, "Confirm delete")
 	edit(sampleGalleryToy)
 	gone := press(oldLink)

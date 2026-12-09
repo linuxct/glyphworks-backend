@@ -173,17 +173,24 @@ func (m *telegramModerator) sendReport(ctx context.Context, n *reportNotice) err
 }
 
 func (m *telegramModerator) send(ctx context.Context, n *reviewNotice) error {
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
 	// The revision is a server-generated lowercase hex ID. Each button carries
 	// 32 hex bytes plus its action, well below Telegram's 64-byte limit.
 	keyboard := `{"inline_keyboard":[[{"text":"Accept","callback_data":"accept:` + n.ID + `"},{"text":"Hide","callback_data":"hide:` + n.ID + `"}]]}`
+	caption := fmt.Sprintf("Title: %q\nKind: %s\nOwner: %s\nToy ID: %s", n.Title, n.Kind, n.OwnerID, n.ToyID)
+	return m.sendToyDocument(ctx, n.Document, caption, keyboard)
+}
+
+func (m *telegramModerator) sendToyDocument(ctx context.Context, document, caption, reviewKeyboard string) error {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
 	// Writes to bytes.Buffer cannot fail. Quote the title so user-supplied
 	// newlines/control characters cannot impersonate the metadata below it.
 	_ = form.WriteField("chat_id", strconv.FormatInt(m.chatID, 10))
-	_ = form.WriteField("caption", fmt.Sprintf("Title: %q\nKind: %s\nOwner: %s\nToy ID: %s", n.Title, n.Kind, n.OwnerID, n.ToyID))
-	_ = form.WriteField("reply_markup", keyboard)
-	_ = form.WriteField("protect_content", "true")
+	_ = form.WriteField("caption", caption)
+	if reviewKeyboard != "" {
+		_ = form.WriteField("reply_markup", reviewKeyboard)
+		_ = form.WriteField("protect_content", "true")
+	}
 	part, err := form.CreatePart(textproto.MIMEHeader{
 		"Content-Disposition": {`form-data; name="document"; filename="toy.json"`},
 		"Content-Type":        {"application/json"},
@@ -191,7 +198,7 @@ func (m *telegramModerator) send(ctx context.Context, n *reviewNotice) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.WriteString(part, n.Document); err != nil {
+	if _, err := io.WriteString(part, document); err != nil {
 		return err
 	}
 	if err := form.Close(); err != nil {

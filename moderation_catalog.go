@@ -43,12 +43,10 @@ type catalogToy struct {
 	ID, ReviewID, Title, Kind, Owner, Status string
 }
 
-const catalogSelect = `SELECT id,review_id,title,kind,user_id,moderation_status FROM toys`
+const catalogColumns = `id,review_id,title,kind,user_id,moderation_status`
 
-func scanCatalogToy(row interface{ Scan(...any) error }) (catalogToy, error) {
-	var item catalogToy
-	err := row.Scan(&item.ID, &item.ReviewID, &item.Title, &item.Kind, &item.Owner, &item.Status)
-	return item, err
+func (item *catalogToy) fields() []any {
+	return []any{&item.ID, &item.ReviewID, &item.Title, &item.Kind, &item.Owner, &item.Status}
 }
 
 type catalogListing struct {
@@ -95,7 +93,7 @@ func catalogPage(ctx context.Context, db *sql.DB, filter, cursor string, backwar
 		}
 		where += seek + "?"
 	}
-	rows, err := tx.QueryContext(ctx, catalogSelect+where+` ORDER BY id `+order+` LIMIT ?`, append(args, catalogPageSize+1)...)
+	rows, err := tx.QueryContext(ctx, `SELECT `+catalogColumns+` FROM toys`+where+` ORDER BY id `+order+` LIMIT ?`, append(args, catalogPageSize+1)...)
 	if err != nil {
 		return page, err
 	}
@@ -106,8 +104,8 @@ func catalogPage(ctx context.Context, db *sql.DB, filter, cursor string, backwar
 			*far = true
 			break
 		}
-		item, err := scanCatalogToy(rows)
-		if err != nil {
+		var item catalogToy
+		if err := rows.Scan(item.fields()...); err != nil {
 			return page, err
 		}
 		page.items = append(page.items, item)
@@ -118,8 +116,15 @@ func catalogPage(ctx context.Context, db *sql.DB, filter, cursor string, backwar
 	return page, rows.Err()
 }
 
-func catalogItem(ctx context.Context, db *sql.DB, reviewID string) (catalogToy, error) {
-	return scanCatalogToy(db.QueryRowContext(ctx, catalogSelect+` WHERE review_id=?`, reviewID))
+func catalogItem(ctx context.Context, db *sql.DB, reviewID string, document *string) (catalogToy, error) {
+	var item catalogToy
+	columns, fields := catalogColumns, item.fields()
+	if document != nil {
+		columns += ",toy"
+		fields = append(fields, document)
+	}
+	err := db.QueryRowContext(ctx, `SELECT `+columns+` FROM toys WHERE review_id=?`, reviewID).Scan(fields...)
+	return item, err
 }
 
 func catalogChange(ctx context.Context, db *sql.DB, reviewID, expected, action string) (bool, error) {

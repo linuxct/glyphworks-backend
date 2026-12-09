@@ -71,7 +71,7 @@ Each valid new submission or changed revision queues its JSON attachment in the 
 
 When someone reports a toy, the bot sends the toy title, ID and report reason to the same private chat. A report does not hide the toy or identify the reporter in Telegram. Reports still in the database on upgrade are queued too; users do not need to submit them again. If Telegram is unavailable, delivery retries. A crash after Telegram accepts a message but before SQLite records delivery can produce a duplicate.
 
-Send **`/list`** in that same chat. Each page shows up to six toy titles and their moderation status in the message itself. Tap a title (then **Start** if Telegram prompts) to manage that revision. Use **Previous** and **Next** to browse, or **Approved** (`/list approved`) to filter. The counts cover all pages.
+Send **`/list`** in that same chat. Each page shows up to six toy titles and their moderation status. Tap a title (then **Start** if Telegram prompts): the bot shows the moderation controls and sends that revision’s `toy.json` as a downloadable file. Open the title again for another copy. Use **Previous** and **Next** to browse, or **Approved** (`/list approved`) to filter.
 
 On the detail screen, **Enable** publishes that revision; **Disable** hides it without deleting it. **Delete → Confirm delete** permanently removes the submission, its reports and any queued review copies from the gallery database. **Cancel** leaves it unchanged. These controls do not recall messages or downloads, erase backups, or refund submission quotas. If the owner edits a submission, reopen it from `/list`.
 

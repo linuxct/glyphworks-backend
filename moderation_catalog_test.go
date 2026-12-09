@@ -131,7 +131,7 @@ func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
 	}
 	gone := func(review string) {
 		t.Helper()
-		if _, err := catalogItem(ctx, a.db, review); !errors.Is(err, sql.ErrNoRows) {
+		if _, err := catalogItem(ctx, a.db, review, nil); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("retrieved obsolete review %s: %v", review, err)
 		}
 	}
@@ -182,7 +182,7 @@ func TestCatalogChangesVisibilityAndPurgesDeletedToy(t *testing.T) {
 		t.Fatalf("current revision missing: %+v (%v)", page, err)
 	}
 	review := page.items[0].ReviewID
-	item, err := catalogItem(ctx, a.db, review)
+	item, err := catalogItem(ctx, a.db, review, nil)
 	want := catalogToy{ID: id, ReviewID: review, Title: "Edit", Kind: "animation", Owner: ownerID, Status: "pending"}
 	if err != nil || item != want {
 		t.Fatalf("current item: %+v (%v), want %+v", item, err, want)
