@@ -1,7 +1,7 @@
 # To deliver private reviews, add -f compose.telegram.yaml (file-backed secrets).
 services:
   gallery:
-    image: ${GALLERY_IMAGE:-ghcr.io/linuxct/glyphworks-backend@sha256:a75d99dcc7404913c5b75dc62cd829cf0a1a9f59cb3f3f746e3539ea92e360f2}
+    image: ${GALLERY_IMAGE:-ghcr.io/linuxct/glyphworks-backend@sha256:914a53fde32ebd0b9dba5a5f7ad7088812efffcb570dba3c380fda265c067096}
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
